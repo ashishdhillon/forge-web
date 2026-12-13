@@ -13,8 +13,11 @@ Public entries are grouped by the London calendar day when production verificati
 completed. Later deployments regenerate that day's accumulated entry, retaining
 previously published outcomes. When a later change makes a published statement
 outdated, the prompt asks for its bullet to be rewritten to the current state,
-citing both the earlier entry and the newer change. Validation enforces only that
-every earlier entry stays cited, so none is dropped. Several deploys produce one daily entry. Same-day
+citing both the earlier entry and the newer change. Validation enforces that
+every earlier entry stays cited, so none is dropped, and that every change
+classified as player is cited by a bullet. A change an earlier same-day entry
+already cited is listed again with `announced_in`, the carried bullets that
+announce it, and needs no second bullet. Several deploys produce one daily entry. Same-day
 updates do not retrigger the popup for players who have already read that date.
 The UI fetches the feed when the app loads. Already-open tabs need a reload.
 
@@ -23,11 +26,12 @@ may cite only player sources. Validation checks accounting, source references an
 retention of published notes. It does not prove factual correctness. Surrounding
 whitespace in generated text is stripped; any other text failure names the field
 and rule (for example `bullet 3 text contains a newline`), and a failed draft
-reports the error of each attempt in the action log. Descriptions
+reports the error of each attempt in the action log, followed by the rejected
+draft: each attempt's error and the last candidate the model returned. Descriptions
 and diff excerpts are bounded and truncation is marked. Public release attachments
-contain only deployment/checkpoint metadata, source IDs, carried public text, and the validated public candidate. Source descriptions,
+contain only deployment/checkpoint metadata, source IDs and their `announced_in` links, carried public text, and the validated public candidate. Source descriptions,
 diffs, internal explanations, model responses, usage and retries remain temporary
-runner files and are not uploaded.
+runner files and are not uploaded; only a failed draft's errors and candidate reach the log.
 
 Publication validates the feed on the VPS, preserves the previous bytes, replaces
 it atomically and verifies the public checksum. Only then is the GitHub release
