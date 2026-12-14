@@ -451,8 +451,9 @@ export function Board({
       data-presentation-motion={turnMotion ? 'turn' : undefined}
     >
       <ZoneMotionLayer
+        key={board.motionGeneration}
         rootRef={motionRootRef}
-        moves={board.presentation?.moves ?? []}
+        presentation={board.presentation}
         viewerSeatId={board.viewerSeatId}
       />
       {/* Only for someone who played the game. A spectator has no "victory", and

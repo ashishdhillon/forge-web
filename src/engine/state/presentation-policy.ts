@@ -14,6 +14,7 @@
  *   advancing it — a rollback resync is the usual cause — so there is no
  *   transition to show, and holding one would animate the change backwards.
  */
+import { damageFact, viewerAnnotations } from './game-events'
 import { annotationDetail, annotationHasType } from './gre-records'
 import { objectZoneType, type GreTables } from './gre-tables'
 import type { CardMeta, CardView } from './gre-view-types'
@@ -52,6 +53,7 @@ export type PresentationMotionKind =
 
 export type PresentationHint = {
   kind: PresentationMotionKind
+  amount?: number
   affectedIds: number[]
   category?: string
 }
@@ -122,7 +124,7 @@ export function presentationHints(step: Step): PresentationHint[] {
   if (step.turnChanged) {
     hints.push({ kind: 'turn', affectedIds: [] })
   }
-  for (const annotation of step.annotations) {
+  for (const annotation of viewerAnnotations(step.state, step.annotations)) {
     const affectedIds = (annotation.affectedIds ?? []).filter((id) => id > 0)
     if (annotationHasType(annotation, AnnotationType.ZoneTransfer)) {
       const category = detailString(annotation, 'category')
@@ -130,7 +132,8 @@ export function presentationHints(step: Step): PresentationHint[] {
         category === 'CastSpell' ? 'cast' : category === 'Resolve' ? 'resolve' : 'zone'
       hints.push({ kind, affectedIds, category })
     } else if (annotationHasType(annotation, AnnotationType.DamageDealt)) {
-      hints.push({ kind: 'damage', affectedIds })
+      const amount = damageFact(annotation)?.amount ?? 0
+      hints.push({ kind: 'damage', affectedIds, ...(amount > 0 ? { amount } : {}) })
     } else if (annotationHasType(annotation, AnnotationType.TappedUntappedPermanent)) {
       hints.push({ kind: 'tap', affectedIds })
     } else if (
