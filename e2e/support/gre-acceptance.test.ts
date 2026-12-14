@@ -2,7 +2,21 @@ import { manaAction, manaSettled, manaSource } from './gre-mana'
 import type { LegalAction } from '../../src/engine/state/gre-view-types'
 import { expect, test } from 'bun:test'
 import type { Locator, Page } from '@playwright/test'
-import { AllowCancel, GameObjectType, ZoneType } from '../../src/engine/generated/gre'
+import {
+  AllowCancel,
+  AnnotationType,
+  GameObjectType,
+  Visibility,
+  ZoneType,
+  type AnnotationInfo,
+} from '../../src/engine/generated/gre'
+import type { TranscriptBundle } from '../../src/engine/replay/gre-transcript'
+import {
+  diffGameState,
+  fullGameState,
+  type GameStateFrameFields,
+} from '../../src/engine/testing/gre-test-frames'
+import { historicalStackResult } from './gre-resolution-history'
 import { promptJournalMatches, staticChoiceLocator } from './gre-acceptance-prompt'
 import { countNamedCards } from './gre-acceptance-zone-count'
 import { selectionInstanceIds, selectionScope } from './gre-selection-scope'
@@ -12,6 +26,7 @@ import {
   conditionsMet,
   modalIndices,
   resolutionContinuation,
+  resolveStack,
   targetDecisionRetired,
 } from './gre-acceptance'
 
@@ -104,6 +119,274 @@ test('resolution only allows a compatible declared continuation', () => {
   })
 })
 
+test('legacy stack resolution leaves the next declared blockers open', async () => {
+  let stackReads = 0
+  let submitted = 0
+  const blockerButton = {
+    isVisible: async () => true,
+    elementHandle: async () => ({
+      click: async () => {
+        submitted += 1
+      },
+      dispose: async () => {},
+    }),
+  }
+  const invisible = {
+    and: () => invisible,
+    filter: () => invisible,
+    first: () => invisible,
+    isVisible: async () => false,
+    isEnabled: async () => false,
+  }
+  class Locator {
+    first() {
+      return this
+    }
+    async _expect() {
+      return { matches: true }
+    }
+    async getAttribute() {
+      return ++stackReads <= 2 ? '1' : '0'
+    }
+    getByRole() {
+      return invisible
+    }
+  }
+  const board = new Locator()
+  const page = {
+    locator: (selector: string) => (selector.startsWith('[data-board]') ? board : invisible),
+    getByRole: (_role: string, options: { name: string }) =>
+      options.name === 'Submit blockers' ? blockerButton : invisible,
+  } as unknown as Page
+
+  await resolveStack(page, [{ pass_until: { prompt: 'DeclareBlockersReq', max_passes: 15 } }])
+
+  expect(submitted).toBe(0)
+
+  stackReads = 0
+  await resolveStack(page)
+  expect(submitted).toBe(1)
+})
+
+test('the journal excuses one hand absence only when a visible redraw explains it', () => {
+  const hand = { zoneId: 1, ownerSeatId: 1, type: ZoneType.Hand }
+  const battlefield = { zoneId: 2, type: ZoneType.Battlefield }
+  const stack = { zoneId: 3, type: ZoneType.Stack }
+  const library = { zoneId: 4, ownerSeatId: 1, type: ZoneType.Library }
+  const parent = {
+    instanceId: 100,
+    grpId: 10,
+    type: GameObjectType.Card,
+    ownerSeatId: 1,
+    controllerSeatId: 1,
+    visibility: Visibility.Private,
+    viewers: [1],
+  }
+  const soldier = {
+    instanceId: 101,
+    grpId: 11,
+    ownerSeatId: 1,
+    controllerSeatId: 1,
+    type: GameObjectType.Token,
+  }
+  const baseline = fullGameState(5, {
+    gameObjects: [parent],
+    zones: [{ ...hand, objectInstanceIds: [100] }, battlefield, stack, library],
+  })
+  const cast = diffGameState(6, {
+    zones: [
+      { ...hand, objectInstanceIds: [] },
+      { ...stack, objectInstanceIds: [100] },
+    ],
+  })
+  const resolve = diffGameState(7, {
+    gameObjects: [soldier],
+    zones: [
+      stack,
+      { ...battlefield, objectInstanceIds: [101] },
+      { ...library, objectInstanceIds: [103] },
+    ],
+  })
+  const drawnCard = { ...parent, instanceId: 104 }
+  const idChange = {
+    type: [AnnotationType.ObjectIdChanged],
+    details: [
+      { key: 'orig_id', valueInt32: [103] },
+      { key: 'new_id', valueInt32: [104] },
+    ],
+  }
+  const transfer: AnnotationInfo = {
+    type: [AnnotationType.ZoneTransfer],
+    affectedIds: [104],
+    details: [
+      { key: 'zone_src', valueInt32: [library.zoneId] },
+      { key: 'zone_dest', valueInt32: [hand.zoneId] },
+      { key: 'category', valueString: ['Draw'] },
+    ],
+  }
+  const drawFields = {
+    gameObjects: [drawnCard],
+    zones: [library, { ...hand, objectInstanceIds: [104] }],
+    annotations: [idChange, transfer],
+  }
+  const draw = diffGameState(8, drawFields)
+  const journal: TranscriptBundle = {
+    version: 2,
+    label: 'Omen',
+    source: 'forge-web-browser',
+    viewerSeatId: 1,
+    batches: [{ messages: [baseline, cast, resolve, draw] }],
+    cards: { '10': { name: 'Riling Dawnbreaker' }, '11': { name: 'Soldier Token' } },
+  }
+  const checks = [
+    { zone_contains: { side: 'ours', zone: 'battlefield', card: 'Soldier Token' } },
+    { zone_not_contains: { side: 'ours', zone: 'hand', card: 'Riling Dawnbreaker' } },
+    { stack_empty: true },
+  ]
+
+  const history = historicalStackResult(checks)!
+  expect(history.absence).toBe(checks[1]!)
+  const otherAbsence = { side: 'ours', zone: 'graveyard', card: 'Plains' }
+  const withOtherAbsence = historicalStackResult([...checks, { zone_not_contains: otherAbsence }])!
+  expect(withOtherAbsence.absence).toBe(checks[1]!)
+  const plains = { ...parent, instanceId: 105, grpId: 12, visibility: Visibility.Public }
+  const plainsInGraveyard = diffGameState(7, {
+    gameObjects: [soldier, plains],
+    zones: [
+      ...resolve.gameStateMessage.zones,
+      { zoneId: 5, type: ZoneType.Graveyard, ownerSeatId: 1, objectInstanceIds: [105] },
+    ],
+  })
+  expect(
+    withOtherAbsence.observed(
+      {
+        ...journal,
+        cards: { ...journal.cards, '12': { name: 'Plains' } },
+        batches: [{ messages: [baseline, cast, plainsInGraveyard, draw] }],
+      },
+      5,
+      8,
+    ),
+  ).toBe(true)
+  expect(
+    historicalStackResult([...checks, { zone_not_contains: { ...otherAbsence, zone: 'hand' } }]),
+  ).toBeNull()
+  const result = history.observed
+  expect(
+    historicalStackResult([
+      ...checks,
+      { zone_not_contains: { side: 'ours', zone: 'hand', card: 'Plains', after: 3 } },
+    ]),
+  ).toBeNull()
+
+  expect(result(journal, 5, 8)).toBe(true)
+  expect(result(journal, 5, 6)).toBe(false)
+  expect(result(journal, 7, 8)).toBe(false)
+  const withDrawFields = (fields: GameStateFrameFields) => ({
+    ...journal,
+    batches: [{ messages: [baseline, cast, resolve, diffGameState(8, fields)] }],
+  })
+  expect(result(withDrawFields({ ...drawFields, annotations: [] }), 5, 8)).toBe(false)
+  expect(result(withDrawFields({ ...drawFields, annotations: [transfer] }), 5, 8)).toBe(false)
+  expect(
+    result(
+      withDrawFields({
+        ...drawFields,
+        zones: [
+          { ...library, objectInstanceIds: [103] },
+          { ...hand, objectInstanceIds: [104] },
+        ],
+      }),
+      5,
+      8,
+    ),
+  ).toBe(false)
+
+  expect(
+    result(
+      withDrawFields({
+        ...drawFields,
+        annotations: [idChange, { ...transfer, temporarilyExcludedSeatIds: [1] }],
+      }),
+      5,
+      8,
+    ),
+  ).toBe(false)
+  expect(
+    result(
+      withDrawFields({
+        ...drawFields,
+        gameObjects: [{ ...drawnCard, visibility: Visibility.Hidden }],
+      }),
+      5,
+      8,
+    ),
+  ).toBe(false)
+  expect(
+    result(
+      {
+        ...journal,
+        batches: [
+          {
+            messages: [
+              baseline,
+              cast,
+              resolve,
+              draw,
+              diffGameState(9, { zones: [hand] }),
+              diffGameState(10, { zones: [{ ...hand, objectInstanceIds: [104] }] }),
+            ],
+          },
+        ],
+      },
+      5,
+      10,
+    ),
+  ).toBe(false)
+  const duplicate = { ...parent, instanceId: 102 }
+  const duplicatesBaseline = fullGameState(5, {
+    gameObjects: [parent, duplicate],
+    zones: [{ ...hand, objectInstanceIds: [100, 102] }, battlefield, stack],
+  })
+  const duplicatesCast = diffGameState(6, {
+    zones: [
+      { ...hand, objectInstanceIds: [102] },
+      { ...stack, objectInstanceIds: [100] },
+    ],
+  })
+  expect(
+    result(
+      { ...journal, batches: [{ messages: [duplicatesBaseline, duplicatesCast, resolve, draw] }] },
+      5,
+      8,
+    ),
+  ).toBe(false)
+  const drainsWithoutResult = diffGameState(7, { zones: [stack] })
+  const unrelatedCast = diffGameState(9, cast.gameStateMessage)
+  const unrelatedResolution = diffGameState(10, resolve.gameStateMessage)
+  expect(
+    result(
+      {
+        ...journal,
+        batches: [
+          {
+            messages: [
+              baseline,
+              cast,
+              drainsWithoutResult,
+              draw,
+              unrelatedCast,
+              unrelatedResolution,
+            ],
+          },
+        ],
+      },
+      5,
+      10,
+    ),
+  ).toBe(false)
+})
+
 test('priority conditions accept only declared player sides', () => {
   expect(acceptanceSide('ours', 'priority')).toBe('ours')
   expect(acceptanceSide('opponent', 'priority')).toBe('opponent')
@@ -181,6 +464,8 @@ test('detail-bearing annotation expectations require exact values', async () => 
 test('target selection echoes do not retire the target decision', () => {
   const targetEcho = {
     request: 12,
+    gameStateId: 10,
+    matchId: 'match',
     decision: '{"kind":"targets","gameStateId":10,"respId":12}',
     kind: 'targets',
     interaction: 7,
@@ -410,6 +695,8 @@ test('mana activation requires settled advancement without a rejection', () => {
     kind: 'actions',
     decision: 'main',
     request: 1,
+    gameStateId: 1,
+    matchId: 'match',
     stack: 0,
     errors: 0,
     terminal: false,

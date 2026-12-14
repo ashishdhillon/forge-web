@@ -6,6 +6,8 @@ import { resolve } from 'node:path'
 import { parse } from 'yaml'
 import { isCombatDeclaration, type ActionCompletionState } from './action-completion'
 import { completionState, resolveResult } from './gre-action-completion'
+import { readBrowserJournal } from './gre-browser-observations'
+import { historicalStackResult } from './gre-resolution-history'
 import { clickControl, requestDispatch, type ControlDispatch } from './gre-request-dispatch'
 import {
   requireSelectionDomain,
@@ -100,6 +102,7 @@ export async function runGreAcceptanceSteps(
   }
   const baseline = { annotationSeq: -1 }
 
+  let resolutionAssertion: { index: number; liveChecks: Condition[] } | undefined
   let actionBefore: {
     state: ActionCompletionState
     annotationSeq: number
@@ -128,7 +131,11 @@ export async function runGreAcceptanceSteps(
     switch (kind) {
       case 'wait':
       case 'expect':
-        await expectConditions(page, conditions(value), baseline)
+        await expectConditions(
+          page,
+          index === resolutionAssertion?.index ? resolutionAssertion.liveChecks : conditions(value),
+          baseline,
+        )
         break
       case 'pass_until':
         await passUntil(page, value as Record<string, unknown>)
@@ -315,14 +322,43 @@ export async function runGreAcceptanceSteps(
           const checks = conditions(result)
           const expectedPrompt = checks.find((check) => 'prompt' in check)
           const expectedCombat = expectedPrompt && combatDeclaration(expectedPrompt['prompt'])
-          const continuation = resolutionContinuation(scenario.steps.slice(index + 1))
+          const following = scenario.steps[index + 1]
+          const isFollowingAssertion =
+            result === following?.['expect'] || result === following?.['wait']
+          const continuation = resolutionContinuation(
+            scenario.steps.slice(index + (isFollowingAssertion ? 2 : 1)),
+          )
+          const history = isFollowingAssertion ? historicalStackResult(checks) : null
+          const liveChecks = history ? checks.filter((check) => check !== history.absence) : checks
+          const continuationCombat = expectedCombat ?? combatDeclaration(continuation?.prompt)
+          const mayReachCombat =
+            !expectedPrompt && continuation != null && continuation.prompt == null
+          let resolvedFromHistory = false
           await resolveResult(page, {
             before: before.state,
-            result: async () =>
-              (await conditionsMet(page, checks, before)) &&
-              (expectedCombat == null || (await combatDeclarationActionable(page, expectedCombat))),
+            result: async (state) => {
+              resolvedFromHistory = false
+              if (!(await conditionsMet(page, liveChecks, before))) {
+                return false
+              }
+              if (!history || (await conditionMet(page, history.absence, before))) {
+                return expectedCombat == null || combatDeclarationActionable(page, expectedCombat)
+              }
+              if (state.stack !== 0) {
+                return false
+              }
+              const journal = await readBrowserJournal(page)
+              resolvedFromHistory =
+                journal?.matchId === state.matchId &&
+                history.observed(journal, before.state.gameStateId, state.gameStateId)
+              return resolvedFromHistory
+            },
             expected: result,
             expectedPrompt: expectedCombat ?? Boolean(expectedPrompt),
+            mayStopAtPrompt: (kind) =>
+              continuationCombat != null
+                ? kind === continuationCombat
+                : mayReachCombat && isCombatDeclaration(kind),
             nextPrompt:
               continuation == null
                 ? undefined
@@ -341,9 +377,15 @@ export async function runGreAcceptanceSteps(
                     return isCombatDeclaration(kind) && combatDeclarationActionable(page, kind)
                   },
           })
+          if (resolvedFromHistory) {
+            // Recheck the live assertions when the adjacent step runs. The
+            // one historical absence was corroborated by a later draw.
+            resolutionAssertion = { index: index + 1, liveChecks }
+          }
           settledStaticChoice.delete(page)
         } else {
-          await test.step('resolve stack (legacy)', () => resolveStack(page))
+          await test.step('resolve stack (legacy)', () =>
+            resolveStack(page, scenario.steps.slice(index + 1)))
         }
         actionBefore = null
         break
@@ -403,7 +445,7 @@ export function resolutionContinuation(
 }
 
 function combatDeclaration(prompt: unknown): 'attackers' | 'blockers' | undefined {
-  const type = promptType(prompt)
+  const type = prompt == null ? null : promptType(prompt)
   if (type === 'DeclareAttackersReq') {
     return 'attackers'
   }
@@ -1285,7 +1327,11 @@ async function distribute(
   await expect(prompt).toBeHidden()
 }
 
-async function resolveStack(page: Page): Promise<void> {
+export async function resolveStack(page: Page, following: RawStep[] = []): Promise<void> {
+  const prompt = resolutionContinuation(following)?.prompt
+  // Leave an explicitly scripted combat declaration for the following step,
+  // even if its controls arrive before the stack display catches up.
+  const awaitedPrompts = new Set(combatDeclaration(prompt) ? [promptType(prompt)] : [])
   if (settledStaticChoice.get(page)) {
     settledStaticChoice.delete(page)
     await page.waitForTimeout(500)
@@ -1305,10 +1351,10 @@ async function resolveStack(page: Page): Promise<void> {
     if (await satisfyPendingOptionalAction(page)) {
       continue
     }
-    if (await satisfyVisibleIncidentalPrompt(page)) {
+    if (await satisfyVisibleIncidentalPrompt(page, awaitedPrompts)) {
       continue
     }
-    if (await clickPass(page, new Set(), true)) {
+    if (await clickPass(page, awaitedPrompts, true)) {
       await expect
         .poll(() => stackEmpty(page), { timeout: 5_000 })
         .toBe(true)
