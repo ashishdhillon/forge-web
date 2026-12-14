@@ -5,6 +5,8 @@
  * independently on every access, re-deriving `playerViews`/`cardsInZone`
  * many times per publish. Compute once per projection input here.
  */
+import { ongoingRelationships } from './ongoing-relationships'
+import { viewerAnnotations } from './game-events'
 import type { GameState } from './gre-accumulator'
 import type { BoardArrow } from './arrow-view'
 import { cardView, cardViewForAction } from './gre-card-view'
@@ -22,7 +24,7 @@ import {
 } from './gre-zone-queries'
 import { GameObjectType, ZoneType, type Action } from '../generated/gre'
 import { counterTotals, permanentState } from './permanent-state'
-import { targetSpecArrows } from './target-spec'
+import { targetSpecAbilityIds, targetSpecArrows } from './target-spec'
 import { emptyPlayer } from './gre-view'
 import { dungeonCardView, dungeonViews, type DungeonView } from './dungeon-view'
 import { seatDesignations } from './seat-designations'
@@ -83,15 +85,14 @@ export function buildBoardProjection(
   const { tables, turn, viewerSeatId } = state
   const actions: Action[] = actionsInFlight ? [] : current.actions
 
-  const counters = counterTotals(state.persistentAnnotations.values())
-  const designations = seatDesignations(state.persistentAnnotations.values())
-  const players = playerViews(
-    tables,
-    viewerSeatId,
-    turn,
-    cardMeta,
-    state.persistentAnnotations.values(),
-  ).map((player) => ({
+  const visibleRows = viewerAnnotations(state, [...state.persistentAnnotations.values()])
+  const currentRows =
+    current === state
+      ? visibleRows
+      : viewerAnnotations(current, [...current.persistentAnnotations.values()])
+  const counters = counterTotals(visibleRows)
+  const designations = seatDesignations(visibleRows)
+  const players = playerViews(tables, viewerSeatId, turn, cardMeta, visibleRows).map((player) => ({
     ...player,
     counters: counters.get(player.seatId) ?? [],
     designations: designations.get(player.seatId) ?? [],
@@ -99,17 +100,11 @@ export function buildBoardProjection(
   const viewer = players.find((player) => player.isViewer) ?? emptyPlayer(viewerSeatId)
   const opponent = players.find((player) => !player.isViewer) ?? null
   const opponentSeatId = opponent?.seatId ?? 0
-  const dungeons = dungeonViews(state.persistentAnnotations.values(), cardMeta)
+  const dungeons = dungeonViews(visibleRows, cardMeta)
   const dungeon = dungeons.get(viewerSeatId) ?? null
   const opponentDungeon = dungeons.get(opponentSeatId) ?? null
   const legalActions = deriveLegalActions(actions, current.tables, cardMeta)
-  const commandZone = commandZoneCards(
-    current.tables,
-    viewerSeatId,
-    actions,
-    cardMeta,
-    current.persistentAnnotations.values(),
-  )
+  const commandZone = commandZoneCards(current.tables, viewerSeatId, actions, cardMeta, currentRows)
   const nonHandActionCards = legalActions.flatMap((action) => {
     if (
       action.zoneType !== ZoneType.Graveyard &&
@@ -127,22 +122,21 @@ export function buildBoardProjection(
     return card ? [{ action, card }] : []
   })
 
-  const decorate = permanentState(state.persistentAnnotations.values(), cardMeta, tables.objects)
+  const withRelationships = ongoingRelationships(state, current, cardMeta, visibleRows, currentRows)
+  const stack = cardsInZone(tables, ZoneType.Stack, 0, actions, cardMeta, viewerSeatId)
+  const stackTargets = stack.some((card) => card.abilityModes?.length)
+    ? targetSpecAbilityIds(visibleRows)
+    : new Map<number, Set<number>>()
+  const decorate = permanentState(visibleRows, cardMeta, tables.objects)
 
   return {
     hand: cardsInZone(tables, ZoneType.Hand, viewerSeatId, actions, cardMeta),
     commandZone,
     opponentCommandZone:
       opponentSeatId > 0
-        ? commandZoneCards(
-            current.tables,
-            opponentSeatId,
-            [],
-            cardMeta,
-            current.persistentAnnotations.values(),
-          )
+        ? commandZoneCards(current.tables, opponentSeatId, [], cardMeta, currentRows)
         : [],
-    commanderGame: hasCommanderRows(current.persistentAnnotations.values()),
+    commanderGame: hasCommanderRows(currentRows),
     emblems: cardsInZone(current.tables, ZoneType.Command, viewerSeatId, [], cardMeta).filter(
       (card) => card.objectType === GameObjectType.Emblem,
     ),
@@ -172,22 +166,24 @@ export function buildBoardProjection(
       cardMeta,
       viewerSeatId,
     ),
-    exile: cardsInZone(tables, ZoneType.Exile, viewerSeatId, actions, cardMeta, viewerSeatId),
+    exile: cardsInZone(tables, ZoneType.Exile, viewerSeatId, actions, cardMeta, viewerSeatId).map(
+      withRelationships,
+    ),
     sideboard: cardsInZone(tables, ZoneType.Sideboard, viewerSeatId, actions, cardMeta),
     libraryTop: visibleLibraryTop(tables, viewerSeatId, viewerSeatId, actions, cardMeta),
     opponentLibraryTop:
       opponentSeatId > 0
         ? visibleLibraryTop(tables, opponentSeatId, viewerSeatId, actions, cardMeta)
         : null,
-    stack: cardsInZone(tables, ZoneType.Stack, 0, actions, cardMeta, viewerSeatId),
+    stack: stack.map((card) => {
+      const view = withRelationships(card)
+      const targets = stackTargets.get(card.instanceId)
+      const modes = card.abilityModes?.filter((mode) => targets?.has(mode.grpId))
+      return modes?.length ? { ...view, targetedModeGrpIds: modes.map((mode) => mode.grpId) } : view
+    }),
     inspectableCards: inspectableCards(tables, viewerSeatId, cardMeta),
     stackCount: stackEntryCount(current.tables),
-    targetArrows: targetSpecArrows(
-      state.persistentAnnotations.values(),
-      tables,
-      viewerSeatId,
-      opponentSeatId,
-    ),
+    targetArrows: targetSpecArrows(visibleRows, tables, viewerSeatId, opponentSeatId),
     legalActions,
     nonHandActionCards,
     players,
@@ -215,7 +211,9 @@ export function buildBoardProjection(
         : [],
     opponentExile:
       opponentSeatId > 0
-        ? cardsInZone(tables, ZoneType.Exile, opponentSeatId, actions, cardMeta, viewerSeatId)
+        ? cardsInZone(tables, ZoneType.Exile, opponentSeatId, actions, cardMeta, viewerSeatId).map(
+            withRelationships,
+          )
         : [],
     canPass: passAction(actions) != null,
   }

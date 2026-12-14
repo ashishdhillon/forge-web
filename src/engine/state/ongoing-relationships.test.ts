@@ -1,0 +1,181 @@
+import { expect, test } from 'bun:test'
+import { applyGsm, EMPTY_GAME_STATE } from './gre-accumulator'
+import { buildBoardProjection } from './gre-projection'
+import {
+  AnnotationType as A,
+  GameStateType,
+  GameObjectType as O,
+  Visibility,
+  ZoneType,
+  type AnnotationInfo,
+} from '../generated/gre'
+
+const meta = new Map([
+  [501, { grpId: 501, name: 'Banishing Light' }],
+  [502, { grpId: 502, name: 'Grizzly Bears' }],
+  [503, { grpId: 503, name: 'Soul Warden' }],
+])
+const detail = (key: string, n: number) => ({ key, valueInt32: [n] })
+const link = {
+  id: 10,
+  type: [A.DisplayCardUnderCard],
+  affectorId: 101,
+  affectedIds: [102],
+  details: [detail('TemporaryZoneTransfer', 1)],
+}
+const trigger = { id: 11, type: [A.TriggeringObject], affectorId: 104, affectedIds: [101] }
+const permission = {
+  id: 12,
+  type: [A.Qualification],
+  affectedIds: [102],
+  details: [detail('QualificationType', 47), detail('SourceParent', 101)],
+}
+const initial = (persistentAnnotations: AnnotationInfo[]) =>
+  applyGsm(EMPTY_GAME_STATE, {
+    type: GameStateType.Full,
+    gameStateId: 1,
+    players: [{ systemSeatNumber: 1 }, { systemSeatNumber: 2 }],
+    zones: [
+      { zoneId: 28, type: ZoneType.Battlefield, objectInstanceIds: [101, 103] },
+      { zoneId: 29, type: ZoneType.Exile, objectInstanceIds: [102] },
+      { zoneId: 30, type: ZoneType.Stack, objectInstanceIds: [104] },
+    ],
+    gameObjects: [
+      {
+        instanceId: 101,
+        grpId: 501,
+        type: O.Card,
+        zoneId: 28,
+        controllerSeatId: 1,
+        ownerSeatId: 1,
+        visibility: Visibility.Public,
+      },
+      {
+        instanceId: 102,
+        grpId: 502,
+        type: O.Card,
+        zoneId: 29,
+        controllerSeatId: 2,
+        ownerSeatId: 2,
+        visibility: Visibility.Public,
+      },
+      {
+        instanceId: 103,
+        grpId: 503,
+        type: O.Card,
+        zoneId: 28,
+        ownerSeatId: 1,
+        visibility: Visibility.Public,
+      },
+      {
+        instanceId: 104,
+        grpId: 704,
+        type: O.Ability,
+        parentId: 103,
+        zoneId: 30,
+        ownerSeatId: 1,
+        visibility: Visibility.Public,
+      },
+    ],
+    persistentAnnotations,
+  })
+const project = (shown: ReturnType<typeof initial>, current = shown) =>
+  buildBoardProjection(shown, meta, false, current)
+
+test('the trigger event, ability source and chosen targets are distinct', () => {
+  const board = project(initial([trigger]))
+  expect(board.stack[0]?.triggeredBy).toEqual(['Banishing Light'])
+  expect(board.stack[0]?.sourceCard?.name).toBe('Soul Warden')
+  expect(board.targetArrows).toEqual([])
+})
+test('exile link and permission live independently and grant no action', () => {
+  const start = initial([link, permission])
+  expect(project(start).opponentExile[0]?.exileLinks).toEqual([
+    { kind: 'linked', name: 'Banishing Light', temporary: true },
+    { kind: 'permission', name: 'Banishing Light' },
+  ])
+  expect(project(start).legalActions).toEqual([])
+  const expired = applyGsm(start, { gameStateId: 2, diffDeletedPersistentAnnotationIds: [12] })
+  expect(project(expired).opponentExile[0]?.exileLinks).toHaveLength(1)
+  expect(project(start, expired).opponentExile[0]?.exileLinks?.map((link) => link.kind)).toEqual([
+    'linked',
+  ])
+  const moved = applyGsm(start, {
+    gameStateId: 2,
+    zones: [
+      { zoneId: 29, type: ZoneType.Exile, objectInstanceIds: [] },
+      { zoneId: 31, type: ZoneType.Graveyard, ownerSeatId: 2, objectInstanceIds: [102] },
+    ],
+  })
+  expect(
+    project(start, moved).opponentExile[0]?.exileLinks?.some((link) => link.kind === 'permission'),
+  ).not.toBe(true)
+  const removed = applyGsm(expired, { gameStateId: 3, diffDeletedPersistentAnnotationIds: [10] })
+  expect(project(removed).opponentExile[0]?.exileLinks).toBeUndefined()
+})
+test('a full snapshot replaces relationships, and an unmarked link promises no return', () => {
+  const start = initial([trigger, link])
+  const next = initial([{ ...link, details: [] }])
+  const shown = applyGsm(start, {
+    type: GameStateType.Full,
+    gameStateId: 2,
+    gameObjects: [...next.tables.objects.values()],
+    zones: [...next.tables.zones.values()],
+    players: [{ systemSeatNumber: 1 }, { systemSeatNumber: 2 }],
+    persistentAnnotations: [...next.persistentAnnotations.values()],
+  })
+  expect(project(shown).stack[0]?.triggeredBy).toBeUndefined()
+  expect(project(shown).opponentExile[0]?.exileLinks).toEqual([
+    { kind: 'linked', name: 'Banishing Light', temporary: false },
+  ])
+})
+test('links cannot reveal a private or face-down cause even under a delayed presentation', () => {
+  const start = initial([trigger, link, permission])
+  for (const changes of [{ visibility: Visibility.Private, viewers: [2] }, { isFacedown: true }]) {
+    const current = applyGsm(start, {
+      gameStateId: 2,
+      gameObjects: [{ ...start.tables.objects.get(101)!, ...changes }],
+    })
+    const board = project(start, current)
+    expect(board.stack[0]?.triggeredBy).toBeUndefined()
+    expect(board.opponentExile[0]?.exileLinks).toEqual([{ kind: 'permission', name: undefined }])
+  }
+})
+test('an excluded, disabled or unrelated row cannot add a relationship', () => {
+  const board = project(
+    initial([
+      { ...trigger, excludedSeatIds: [1] },
+      { ...link, details: [detail('Disable', 1)] },
+      { ...permission, details: [detail('QualificationType', 40)] },
+    ]),
+  )
+  expect(board.stack[0]?.triggeredBy).toBeUndefined()
+  expect(board.opponentExile[0]?.exileLinks).toBeUndefined()
+})
+
+test('a matching printing cannot stand in for a hidden grantor', () => {
+  const row = {
+    ...permission,
+    affectorId: 101,
+    details: [...permission.details, detail('parent_grpid', 501)],
+  }
+  const start = initial([row])
+  const other = applyGsm(start, {
+    gameStateId: 2,
+    gameObjects: [
+      { ...start.tables.objects.get(101)!, visibility: Visibility.Private, viewers: [2] },
+      { ...start.tables.objects.get(103)!, grpId: 501 },
+    ],
+  })
+  expect(project(other).opponentExile[0]?.exileLinks).toEqual([
+    { kind: 'permission', name: undefined },
+  ])
+  for (const extra of [[detail('parent_grpid', 501)], [detail('SourceParent', 0)]]) {
+    const board = initial([{ ...permission, details: [detail('QualificationType', 47), ...extra] }])
+    expect(project(board).opponentExile[0]?.exileLinks?.[0]?.name).toBeUndefined()
+  }
+  const exact = initial([
+    { ...permission, affectorId: 101, details: [detail('QualificationType', 47)] },
+  ])
+  expect(project(exact).opponentExile[0]?.exileLinks?.[0]?.name).toBe('Banishing Light')
+})

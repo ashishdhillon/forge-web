@@ -1,4 +1,5 @@
 import { enumName } from '@engine/wire/gre-proto'
+import { stackAbilityRules } from './ability-text'
 import { emblemCardView } from './emblem-projection'
 import {
   ActionType,
@@ -31,6 +32,12 @@ export function cardView(
   const meta = cardMeta.get(grpId)
   const sourceMeta = sourceGrpId ? cardMeta.get(sourceGrpId) : undefined
   const linkedFaces = linkedFaceViews(meta, cardMeta)
+  const ability =
+    object.type === GameObjectType.Ability ? sourceMeta?.abilities?.[grpId] : undefined
+  const abilityModes = ability?.modalChildGrpIds?.flatMap((id) => {
+    const mode = sourceMeta?.abilities?.[id]
+    return mode?.text ? [{ grpId: id, text: mode.text }] : []
+  })
   return {
     instanceId: object.instanceId,
     grpId,
@@ -50,8 +57,9 @@ export function cardView(
     linkedFaces,
     rulesText:
       object.type === GameObjectType.Ability
-        ? (sourceMeta?.abilities?.[grpId]?.text ?? '')
+        ? stackAbilityRules(ability?.text ?? '', abilityModes, sourceMeta?.rulesText)
         : (meta?.rulesText ?? ''),
+    ...(abilityModes?.length ? { abilityModes } : {}),
     imageUrl: meta?.imageUrl ?? sourceMeta?.imageUrl ?? '',
     faceDown: object.isFacedown === true,
     ...(object.isCopy === true ? { copy: true } : {}),

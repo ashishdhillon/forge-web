@@ -22,7 +22,12 @@ export type CardFaceView = {
   defense?: string
 }
 
+export type ExileLink =
+  { kind: 'linked'; name?: string; temporary: boolean } | { kind: 'permission'; name?: string }
+
 export type CardView = {
+  triggeredBy?: string[]
+  exileLinks?: ExileLink[]
   instanceId: number
   grpId: number
   /**
@@ -73,6 +78,10 @@ export type CardView = {
   playableActivation: boolean
   imageUrl: string
   controllerSeatId: number
+  /** The catalog's modes for this particular stack ability. */
+  abilityModes?: ReadonlyArray<{ grpId: number; text: string }>
+  /** Child mode IDs confirmed by persistent target groups on this stack instance. */
+  targetedModeGrpIds?: number[]
   /** The card that created this stack ability, when its object is available. */
   sourceCard?: CardView
   /** Evergreen keywords currently active on the card, for display as marks.
@@ -360,6 +369,7 @@ export function abilityCard(
 
 export type AbilityMeta = {
   text: string
+  modalChildGrpIds?: number[]
   manaCost?: string | null
   keyword?: string | null
 }
