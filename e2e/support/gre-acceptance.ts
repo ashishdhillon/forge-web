@@ -1,12 +1,28 @@
+import type { GreStore } from '../../src/engine/runtime/gre-store'
 import { test, expect, errors, type Locator, type Page } from '@playwright/test'
 import { startPuzzleGame } from './gre-test'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { parse } from 'yaml'
-import type { ActionCompletionState } from './action-completion'
+import { isCombatDeclaration, type ActionCompletionState } from './action-completion'
 import { completionState, resolveResult } from './gre-action-completion'
 import { clickControl, requestDispatch, type ControlDispatch } from './gre-request-dispatch'
-import { ActionType } from '../../src/engine/generated/gre'
+import {
+  requireSelectionDomain,
+  selectionButtons,
+  selectionScope,
+  type SelectionSpec,
+} from './gre-selection-scope'
+import {
+  promptLocator,
+  promptType,
+  promptVisible,
+  staticChoiceLocator,
+  type StaticChoiceSpec,
+} from './gre-acceptance-prompt'
+import { zoneCount, type ZoneCountSpec } from './gre-acceptance-zone-count'
+import { ActionType, AnnotationType, CastingTimeOptionType } from '../../src/engine/generated/gre'
+import { activateMana, manaSource, type ManaStep } from './gre-mana'
 
 export type RawSuite = {
   name: string
@@ -123,7 +139,9 @@ export async function runGreAcceptanceSteps(
       case 'cast':
         await cast(
           page,
-          typeof value === 'string' ? { type: 'cast', card: value } : (value as ActionSpec),
+          typeof value === 'string'
+            ? { type: 'cast', card: value, zone: 'hand' }
+            : { zone: 'hand', ...(value as ActionSpec) },
         )
         break
       case 'cast_adventure':
@@ -206,6 +224,9 @@ export async function runGreAcceptanceSteps(
       case 'block':
         await block(page, value as { blocker: string; attacker: string })
         break
+      case 'activate_mana':
+        await activateMana(page, typeof value === 'string' ? { card: value } : (value as ManaStep))
+        break
       case 'activate':
         await activate(
           page,
@@ -232,12 +253,16 @@ export async function runGreAcceptanceSteps(
           await choose(page, value as { optional_cost?: string; cto_id?: number; label?: string })
         }
         break
-      case 'select_card':
-        await selectCard(page, value as { side: string; zone: string; card: string })
+      case 'select_card': {
+        const spec = value as Omit<SelectionSpec, 'cards'> & { card: string }
+        await selectN(page, [spec.card], selectionScope(spec))
         break
-      case 'select_cards':
-        await selectN(page, (value as { cards: string[] }).cards)
+      }
+      case 'select_cards': {
+        const spec = value as SelectionSpec
+        await selectN(page, spec.cards, selectionScope(spec))
         break
+      }
       case 'group_keep': {
         await expect(promptLocator(page, 'GroupReq')).toBeVisible({ timeout: 20_000 })
         const submit = page.getByRole('button', { name: 'Submit groups', exact: true })
@@ -246,19 +271,19 @@ export async function runGreAcceptanceSteps(
         break
       }
       case 'search_cards':
-        await searchCards(page, (value as { cards: string[] }).cards)
+        await searchCards(page, value as { side: string; cards: string[] })
         break
       case 'select_cost':
-        await selectCost(page, value as { side?: string; zone: string; cards: string[] })
+        await selectCost(page, value as SelectionSpec)
         break
       case 'order_cards':
         await orderCards(page, value as string[])
         break
       case 'modal_choice':
-        await modalChoice(page, value as { index: number })
+        await modalChoice(page, value as ModalChoice)
         break
       case 'static_choice':
-        await staticChoice(page, value as { id: number })
+        await staticChoice(page, value as StaticChoiceSpec)
         break
       case 'mana_type_choices':
         await chooseManaTypes(page, value as string[])
@@ -288,17 +313,33 @@ export async function runGreAcceptanceSteps(
         ) {
           const before = actionBefore
           const checks = conditions(result)
-          const next = scenario.steps.slice(index + 1).find((step) => !('expect' in step))
-          const nextPrompt = (next?.['pass_until'] as Record<string, unknown> | undefined)?.[
-            'prompt'
-          ]
+          const expectedPrompt = checks.find((check) => 'prompt' in check)
+          const expectedCombat = expectedPrompt && combatDeclaration(expectedPrompt['prompt'])
+          const continuation = resolutionContinuation(scenario.steps.slice(index + 1))
           await resolveResult(page, {
             before: before.state,
-            result: () => conditionsMet(page, checks, before),
+            result: async () =>
+              (await conditionsMet(page, checks, before)) &&
+              (expectedCombat == null || (await combatDeclarationActionable(page, expectedCombat))),
             expected: result,
-            expectedPrompt: checks.some((check) => 'prompt' in check),
+            expectedPrompt: expectedCombat ?? Boolean(expectedPrompt),
             nextPrompt:
-              nextPrompt == null ? undefined : () => promptVisible(page, promptType(nextPrompt)),
+              continuation == null
+                ? undefined
+                : async (kind) => {
+                    if (!(await conditionsMet(page, continuation.checks, baseline))) {
+                      return false
+                    }
+                    if (continuation.prompt != null) {
+                      const combat = combatDeclaration(continuation.prompt)
+                      return combat == null
+                        ? promptVisible(page, continuation.prompt)
+                        : kind === combat &&
+                            (await combatDeclarationActionable(page, combat)) &&
+                            promptVisible(page, continuation.prompt)
+                    }
+                    return isCombatDeclaration(kind) && combatDeclarationActionable(page, kind)
+                  },
           })
           settledStaticChoice.delete(page)
         } else {
@@ -332,6 +373,52 @@ function resolutionResult(steps: RawStep[], index: number): unknown {
     return { prompt: 'OptionalActionMessage' }
   }
   return following?.['expect'] ?? following?.['wait']
+}
+
+export function resolutionContinuation(
+  steps: RawStep[],
+): { checks: Condition[]; prompt?: unknown } | undefined {
+  const checks: Condition[] = []
+  for (const step of steps) {
+    const assertion = step['expect'] ?? step['wait']
+    if (assertion != null) {
+      checks.push(...conditions(assertion))
+      continue
+    }
+    if ('attack' in step || 'attack_all' in step) {
+      return { checks, prompt: 'DeclareAttackersReq' }
+    }
+    if ('block' in step) {
+      return { checks, prompt: 'DeclareBlockersReq' }
+    }
+    if ('pass_until' in step) {
+      const pass = step['pass_until'] as Record<string, unknown>
+      const prompt = conditions(pass).find((check) => 'prompt' in check)
+      // An explicit pass loop owns the next incidental combat declaration.
+      return { checks, ...(prompt ? { prompt: prompt['prompt'] } : {}) }
+    }
+    return undefined
+  }
+  return { checks }
+}
+
+function combatDeclaration(prompt: unknown): 'attackers' | 'blockers' | undefined {
+  const type = promptType(prompt)
+  if (type === 'DeclareAttackersReq') {
+    return 'attackers'
+  }
+  if (type === 'DeclareBlockersReq') {
+    return 'blockers'
+  }
+  return undefined
+}
+
+async function combatDeclarationActionable(page: Page, kind: 'attackers' | 'blockers') {
+  return page
+    .locator(`[data-prompt="${kind}"] button:enabled:not([aria-disabled="true"])`)
+    .filter({ visible: true })
+    .first()
+    .isVisible()
 }
 
 async function expectConditions(
@@ -492,22 +579,22 @@ async function expectCondition(
     case 'annotation_seen_in_phase':
       await expect.poll(() => annotationPhaseReached(page, value, baseline)).toBe(true)
       break
-    case 'zone_count': {
-      const spec = value as { side: string; zone: string; count: number }
+    case 'zone_count':
+    case 'zone_count_at_least':
       await expect
-        .poll(() => zoneCount(page, spec.side, spec.zone), { timeout: 20_000 })
-        .toBe(spec.count)
+        .poll(() => conditionMet(page, check, baseline), {
+          timeout: 20_000,
+          message: `Expected browser ${kind} ${JSON.stringify(value)}`,
+        })
+        .toBe(true)
       break
-    }
-    case 'zone_count_at_least': {
-      const spec = value as { side: string; zone: string; count: number }
-      await expect
-        .poll(() => zoneCount(page, spec.side, spec.zone), { timeout: 20_000 })
-        .toBeGreaterThanOrEqual(spec.count)
-      break
-    }
     case 'prompt':
-      await expect(promptLocator(page, promptType(value))).toBeVisible({ timeout: 20_000 })
+      await expect
+        .poll(() => promptVisible(page, value), {
+          timeout: 20_000,
+          message: `Expected browser prompt ${JSON.stringify(value)}`,
+        })
+        .toBe(true)
       break
     case 'stack_empty':
       await expect.poll(() => stackSize(page), { timeout: 20_000 }).toBe('0')
@@ -602,16 +689,14 @@ async function conditionMet(
       return annotationSeen(page, value, baseline)
     case 'annotation_seen_in_phase':
       return annotationPhaseReached(page, value, baseline)
-    case 'zone_count': {
-      const spec = value as { side: string; zone: string; count: number }
-      return (await zoneCount(page, spec.side, spec.zone)) === spec.count
-    }
+    case 'zone_count':
     case 'zone_count_at_least': {
-      const spec = value as { side: string; zone: string; count: number }
-      return (await zoneCount(page, spec.side, spec.zone)) >= spec.count
+      const spec = value as ZoneCountSpec
+      const count = await zoneCount(page, spec)
+      return count != null && (kind === 'zone_count' ? count === spec.count : count >= spec.count)
     }
     case 'prompt':
-      return promptVisible(page, promptType(value))
+      return promptVisible(page, value)
     case 'stack_empty':
       return stackEmpty(page)
     case 'outcome':
@@ -643,74 +728,8 @@ function terminalOutcome(page: Page, kind: 'winner' | 'loser', value: unknown) {
   return page.getByRole('dialog', { name: viewerWon ? 'Victory' : 'Defeat', exact: true })
 }
 
-function promptType(value: unknown): string {
-  if (typeof value === 'string') {
-    return value
-  }
-  if (
-    value &&
-    typeof value === 'object' &&
-    typeof (value as { type?: unknown }).type === 'string'
-  ) {
-    return (value as { type: string }).type
-  }
-  return String(value)
-}
-
 // A selection's submit button; an optional one answered empty reads "Choose none".
 const SUBMIT_SELECTION = /^(?:Submit (?:selection|cost)|Choose none)$/
-
-// Player-facing prompt headings (mirror of PromptDock KIND_HEADINGS). The UI no
-// longer shows raw request codes, so match scenarios against the humanised text.
-const PROMPT_HEADINGS: Record<string, string | RegExp> = {
-  DeclareAttackersReq: 'Declare attackers',
-  DeclareBlockersReq: 'Declare blockers',
-  SelectTargetsReq: 'target',
-  DistributionReq: 'Distribute the amount',
-  AssignDamageReq: 'Assign combat damage',
-  GroupReq: 'Arrange cards',
-  OrderReq: 'Order cards',
-  SearchReq: /^Search (?:your |opponent's )?library$/,
-  SearchFromGroupsReq: /^Search (?:your |opponent's )?library$/,
-  SelectNReq: 'Choose options',
-  PayCostsReq: 'Pay costs',
-  NumericInputReq: 'Choose X',
-  StringInputReq: 'Choose a card name',
-  OptionalActionMessage: 'Optional action',
-  CastingTimeOptionsReq: /Choose (?:how to cast|a mode\b|modes\b)/,
-}
-
-function expectedHeading(prompt: string): string | RegExp {
-  return PROMPT_HEADINGS[prompt] ?? prompt
-}
-
-async function promptVisible(page: Page, prompt: string): Promise<boolean> {
-  if (prompt === 'SelectNReq') {
-    return page
-      .locator('[data-prompt="selectN"]')
-      .isVisible()
-      .catch(() => false)
-  }
-  const heading = await currentPromptText(page)
-  if (!heading) {
-    return false
-  }
-  const expected = expectedHeading(prompt)
-  return (
-    (typeof expected === 'string' ? heading.includes(expected) : expected.test(heading)) ||
-    (prompt === 'CastingTimeOptionsReq' && heading === 'Cast your vote')
-  )
-}
-
-async function currentPromptText(page: Page): Promise<string> {
-  return (
-    (await page
-      .locator('[data-prompt]')
-      .getByRole('heading')
-      .textContent({ timeout: 100 })
-      .catch(() => '')) ?? ''
-  )
-}
 
 async function playLand(page: Page, card: string): Promise<void> {
   const locator = actionLocator(page, 'play_land', card).first()
@@ -719,12 +738,10 @@ async function playLand(page: Page, card: string): Promise<void> {
 }
 
 export async function cast(page: Page, spec: ActionSpec): Promise<void> {
-  const alternative =
-    spec.alt_cost != null
-      ? true
-      : spec.zone === 'graveyard' || spec.zone === 'exile'
-        ? undefined
-        : false
+  // An unspecified price prefers the regular hand offer but can use a sole
+  // alternative. An explicitly requested alternative never falls back.
+  const preferRegular = spec.alt_cost == null && (spec.zone == null || spec.zone === 'hand')
+  const alternative = spec.alt_cost == null ? undefined : true
   const source = castActionLocator(
     page,
     spec.card,
@@ -734,6 +751,7 @@ export async function cast(page: Page, spec: ActionSpec): Promise<void> {
   ).first()
   await expect(source).toBeVisible({ timeout: 20_000 })
   const directAction = (await source.getAttribute('data-action-key')) != null
+  const multiple = await hasMultipleActions(source)
   await clickVisibleCard(source)
   if (directAction) {
     return
@@ -742,12 +760,7 @@ export async function cast(page: Page, spec: ActionSpec): Promise<void> {
   const chooser = page
     .getByRole('dialog', { name: `Choose an action for ${spec.card}` })
     .or(page.getByLabel(`${spec.card} actions`))
-  if (
-    !(await chooser
-      .first()
-      .isVisible({ timeout: 250 })
-      .catch(() => false))
-  ) {
+  if (!multiple && !(await chooser.first().isVisible())) {
     return
   }
   const alternativeSelector = alternative == null ? '' : `[data-alternative-cost="${alternative}"]`
@@ -758,8 +771,20 @@ export async function cast(page: Page, spec: ActionSpec): Promise<void> {
       `[data-action-key][data-action-type="${ActionType.Cast}"]${alternativeSelector}${ability}`,
     )
     .filter({ visible: true })
+  await expect(exactChoice.first()).toBeVisible()
+  if (preferRegular) {
+    const regular = exactChoice.and(page.locator('[data-alternative-cost="false"]'))
+    if (await regular.count()) {
+      await regular.click()
+      return
+    }
+  }
   await expect(exactChoice).toHaveCount(1)
   await exactChoice.click()
+}
+
+async function hasMultipleActions(card: Locator) {
+  return ((await card.getAttribute('data-action-types'))?.trim().split(/\s+/).length ?? 0) > 1
 }
 
 async function performSpecialAction(
@@ -769,9 +794,12 @@ async function performSpecialAction(
 ): Promise<void> {
   const card = visibleActionCard(page, cardName, undefined, actionType).first()
   await expect(card).toBeVisible({ timeout: 20_000 })
+  const multiple = await hasMultipleActions(card)
   await clickVisibleCard(card)
-  const chooser = page.getByRole('dialog', { name: `Choose an action for ${cardName}` })
-  if (!(await chooser.isVisible({ timeout: 250 }).catch(() => false))) {
+  const chooser = page
+    .getByRole('dialog', { name: `Choose an action for ${cardName}` })
+    .or(page.getByLabel(`${cardName} actions`, { exact: true }))
+  if (!multiple && !(await chooser.isVisible())) {
     return
   }
   const action = chooser.locator(`[data-action-type="${actionType}"]`)
@@ -807,9 +835,17 @@ async function choose(
   await expect(promptLocator(page, 'CastingTimeOptionsReq')).toBeVisible({ timeout: 20_000 })
   const prompt = page.locator('[data-prompt]')
   const locator = spec.label
-    ? prompt.getByRole('button', { name: spec.label, exact: true })
+    ? spec.optional_cost === 'additional_cost'
+      ? prompt.locator(`[data-option-type="${CastingTimeOptionType.AdditionalCost}"]`).filter({
+          hasText: new RegExp(
+            '^' + spec.label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(?: – |$)',
+          ),
+        })
+      : prompt.getByRole('button', { name: spec.label, exact: true })
     : spec.cto_id != null
-      ? prompt.locator(`[data-cto-id][data-choice-id="${spec.cto_id}"]`).first()
+      ? prompt.locator(
+          `[data-cto-id="${spec.cto_id}"]:not([data-choice-id]), [data-cto-id][data-choice-id="${spec.cto_id}"]`,
+        )
       : prompt
           .locator(`[data-option-type="${castingOptionType(spec.optional_cost ?? '')}"]`)
           .first()
@@ -817,19 +853,62 @@ async function choose(
   await locator.click()
 }
 
-async function modalChoice(page: Page, spec: { index: number }): Promise<void> {
-  await expect(promptLocator(page, 'CastingTimeOptionsReq')).toBeVisible({ timeout: 20_000 })
-  const locator = page.locator('[data-prompt] button[data-cto-id][data-grp-id]').nth(spec.index)
-  await expect(locator).toBeVisible({ timeout: 20_000 })
-  await locator.click()
+type ModalChoice = { index: number } | { indices: number[] }
+
+export function modalIndices(spec: ModalChoice) {
+  const indices = 'indices' in spec ? spec.indices : [spec.index]
+  if (
+    !Array.isArray(indices) ||
+    !indices.length ||
+    indices.some((i) => !Number.isInteger(i) || i < 0)
+  ) {
+    throw new Error(`Unsupported browser modal choice: ${JSON.stringify(spec)}`)
+  }
+  return indices
 }
 
-async function staticChoice(page: Page, spec: { id: number }): Promise<void> {
-  await expect(promptLocator(page, 'SelectNReq')).toBeVisible({ timeout: 20_000 })
-  const choice = page.locator(`[data-prompt] [data-choice-id="${spec.id}"]`)
-  await expect(choice).toBeVisible({ timeout: 20_000 })
+async function modalChoice(page: Page, spec: ModalChoice): Promise<void> {
+  const prompt = promptLocator(page, 'CastingTimeOptionsReq')
+  await expect(prompt).toBeVisible({ timeout: 20_000 })
+  const choices = prompt.locator('button[data-cto-id][data-grp-id]')
+  const indices = modalIndices(spec)
+  const submit = prompt.getByRole('button', { name: 'Submit modes', exact: true })
+  const staged = await submit.isVisible()
+  if (!staged && indices.length !== 1) {
+    throw new Error('A single-choice prompt cannot accept multiple modes')
+  }
+  const counts = new Map<number, number>()
+  for (const index of indices) {
+    const choice = choices.nth(index)
+    await expect(choice).toBeEnabled()
+    const add = staged ? await choice.getAttribute('aria-label') : null
+    await choice.click()
+    if (staged) {
+      if (add?.startsWith('Add ')) {
+        const count = (counts.get(index) ?? 0) + 1
+        counts.set(index, count)
+        await expect(
+          prompt.getByLabel(`${add.slice(4)} selected ${count} times`, { exact: true }),
+        ).toBeVisible()
+      } else {
+        await expect(choice).toHaveAttribute('aria-pressed', 'true')
+      }
+    }
+  }
+  if (staged) {
+    await expect(submit).toBeEnabled()
+    await submit.click()
+  }
+}
+
+async function staticChoice(page: Page, spec: StaticChoiceSpec): Promise<void> {
+  const prompt = promptLocator(page, 'SelectNReq')
+  const choice = staticChoiceLocator(prompt, spec)
+  await expect(choice, `Expected browser static choice ${JSON.stringify(spec)}`).toBeVisible({
+    timeout: 20_000,
+  })
   await choice.click()
-  const submit = page.getByRole('button', { name: SUBMIT_SELECTION })
+  const submit = prompt.getByRole('button', { name: SUBMIT_SELECTION })
   await expect(submit).toBeEnabled({ timeout: 5_000 })
   await submit.click()
   settledStaticChoice.set(page, true)
@@ -900,9 +979,35 @@ async function chooseManaTypes(page: Page, choices: string[]): Promise<void> {
 }
 
 async function turnFaceUp(page: Page, card: string): Promise<void> {
-  const locator = visibleActionCard(page, card, 'battlefield', 8).first()
-  await expect(locator).toBeVisible({ timeout: 20_000 })
-  await clickVisibleCard(locator)
+  // The public tile conceals the face. Match only the current player's
+  // authorized view of the face, then operate the exact rendered instance.
+  const tile = page.locator(
+    `[data-owner="self"][data-zone="battlefield"] [data-action-types~="${ActionType.SpecialTurnFaceUp}"]`,
+  )
+  await expect(tile.first()).toBeVisible({ timeout: 10_000 })
+  const ids = await page.evaluate(async (name) => {
+    const path = '/src/engine/runtime/gre-store.ts'
+    const { greStore } = (await import(path)) as {
+      greStore: GreStore
+    }
+    return greStore
+      .snapshot()
+      .battlefield.filter((c) => c.faceDown && c.hiddenFace?.name === name)
+      .map((c) => c.instanceId)
+  }, card)
+  if (!ids.length) {
+    throw new Error(`No known face-down source for ${card}`)
+  }
+  const source = tile.and(page.locator(ids.map((id) => `[data-instance-id="${id}"]`).join(', ')))
+  await expect(source).toHaveCount(1)
+  const multiple = await hasMultipleActions(source)
+  await clickVisibleCard(source)
+  if (multiple) {
+    await page
+      .getByRole('dialog')
+      .locator(`[data-action-type="${ActionType.SpecialTurnFaceUp}"]`)
+      .click()
+  }
 }
 
 async function clickVisibleCard(card: Locator): Promise<void> {
@@ -967,17 +1072,8 @@ async function cancelAction(page: Page): Promise<void> {
   await expect(prompt).toBeHidden({ timeout: 20_000 })
 }
 
-async function selectCard(
-  page: Page,
-  spec: { side: string; zone: string; card: string },
-): Promise<void> {
-  await selectN(page, [spec.card])
-}
-
-async function selectCost(
-  page: Page,
-  spec: { side?: string; zone: string; cards: string[] },
-): Promise<void> {
+async function selectCost(page: Page, spec: SelectionSpec): Promise<void> {
+  const scope = selectionScope(spec)
   const prompt = page.locator('[data-prompt]').first()
   await expect
     .poll(
@@ -1005,11 +1101,8 @@ async function selectCost(
   const kind = await prompt.getAttribute('data-prompt')
   if (kind === 'payCosts') {
     for (const card of spec.cards) {
-      const choice = page
-        .locator('[data-prompt="payCosts"]')
-        .getByRole('button', { name: card, exact: true })
+      const choice = await selectionButtons(page, prompt, scope, card)
       const previousCount = await choice.count()
-      await expect(choice).toBeVisible({ timeout: 20_000 })
       await choice.first().click()
       await expect.poll(() => choice.count(), { timeout: 20_000 }).toBeLessThan(previousCount)
     }
@@ -1021,13 +1114,21 @@ async function selectCost(
     return
   }
   if (kind === 'selectN') {
-    await submitSelectN(page, spec.cards)
+    await submitSelectN(page, spec.cards, scope)
     return
   }
+  const targets: Locator[] = []
   for (const card of spec.cards) {
-    const target = prompt.getByRole('button', { name: card }).first()
-    await expect(target).toBeVisible({ timeout: 20_000 })
-    await target.click()
+    const target = (await selectionButtons(page, prompt, scope, card))
+      .and(page.locator('[aria-pressed="false"]'))
+      .first()
+    const id = await target.getAttribute('data-instance-id', { timeout: 20_000 })
+    if (id == null) {
+      throw new Error(`Cost target has no instance id: ${card}`)
+    }
+    const instance = page.locator(`[data-instance-id="${id}"]`)
+    targets.push(prompt.locator(`[data-instance-id="${id}"][aria-pressed="true"]`))
+    await target.and(instance).click()
   }
   const submit = prompt.getByRole('button', { name: 'Submit targets' })
   await expect
@@ -1039,17 +1140,8 @@ async function selectCost(
         ) {
           return 'advanced'
         }
-        const selected = await Promise.all(
-          spec.cards.map((card) =>
-            prompt
-              .getByRole('button', { name: card })
-              .first()
-              .getAttribute('aria-pressed')
-              .catch(() => null),
-          ),
-        )
         if (
-          selected.every((value) => value === 'true') &&
+          (await Promise.all(targets.map((target) => target.isVisible()))).every(Boolean) &&
           (await submit.isEnabled().catch(() => false))
         ) {
           return 'submit'
@@ -1059,32 +1151,35 @@ async function selectCost(
       { timeout: 20_000 },
     )
     .not.toBe('waiting')
-  const selected = await Promise.all(
-    spec.cards.map((card) =>
-      prompt
-        .getByRole('button', { name: card })
-        .first()
-        .getAttribute('aria-pressed')
-        .catch(() => null),
-    ),
-  )
   if (
-    selected.every((value) => value === 'true') &&
+    (await Promise.all(targets.map((target) => target.isVisible()))).every(Boolean) &&
     (await submit.isEnabled().catch(() => false))
   ) {
     await submit.click()
   }
 }
 
-async function selectN(page: Page, cards: string[]): Promise<void> {
+async function selectN(
+  page: Page,
+  cards: string[],
+  scope?: ReturnType<typeof selectionScope>,
+): Promise<void> {
   const prompt = promptLocator(page, 'SelectNReq')
   await expect(prompt).toBeVisible({ timeout: 20_000 })
-  await submitSelectN(page, cards)
+  await submitSelectN(page, cards, scope)
 }
 
-async function searchCards(page: Page, cards: string[]): Promise<void> {
+async function searchCards(
+  page: Page,
+  { side, cards }: { side: string; cards: string[] },
+): Promise<void> {
   const prompt = page.locator('[data-prompt="search"]')
   await expect(prompt).toBeVisible({ timeout: 20_000 })
+  const heading =
+    acceptanceSide(side, 'search_cards') === 'ours'
+      ? 'Search your library'
+      : "Search opponent's library"
+  await expect(prompt.getByRole('heading', { name: heading, exact: true })).toBeVisible()
   for (const card of cards) {
     await prompt
       .getByRole('button', { name: card, exact: true })
@@ -1097,14 +1192,42 @@ async function searchCards(page: Page, cards: string[]): Promise<void> {
   await submit.click()
 }
 
-async function submitSelectN(page: Page, cards: string[]): Promise<void> {
-  const prompt = page.locator('[data-prompt]')
-  for (const card of cards) {
-    const locator = prompt.getByRole('button', { name: card }).first()
-    await expect(locator).toBeVisible({ timeout: 20_000 })
-    await locator.click()
+async function submitSelectN(
+  page: Page,
+  cards: string[],
+  scope?: ReturnType<typeof selectionScope>,
+): Promise<void> {
+  const prompt = page.locator('[data-prompt="selectN"]')
+  const selected: Locator[] = []
+  if (scope && cards.length === 0) {
+    await requireSelectionDomain(page, prompt, scope)
   }
-  const submit = page.getByRole('button', { name: SUBMIT_SELECTION })
+  for (const card of cards) {
+    const choices = scope
+      ? await selectionButtons(page, prompt, scope, card)
+      : prompt.getByRole('button', { name: card })
+    const locator = choices.and(page.locator('[aria-pressed="false"]')).first()
+    await expect(locator).toBeVisible({ timeout: 20_000 })
+    if (scope) {
+      const id = await locator.getAttribute('data-instance-id', { timeout: 20_000 })
+      if (id == null) {
+        throw new Error(`Card choice has no instance id: ${card}`)
+      }
+      selected.push(prompt.locator(`[data-instance-id="${id}"][aria-pressed="true"]`))
+      await locator.and(page.locator(`[data-instance-id="${id}"]`)).click()
+    } else {
+      await locator.click()
+    }
+  }
+  for (const choice of selected) {
+    await expect(choice).toBeVisible()
+  }
+  if (scope) {
+    await expect(prompt.getByRole('button', { pressed: true })).toHaveCount(cards.length)
+  }
+  const submit = prompt.getByRole('button', {
+    name: scope && cards.length === 0 ? /^Choose none$/ : SUBMIT_SELECTION,
+  })
   await expect(submit).toBeEnabled({ timeout: 20_000 })
   await submit.click()
 }
@@ -1376,6 +1499,9 @@ function actionLocator(
   altCost?: string,
   abilityGrpId?: number,
 ) {
+  if (type === 'activate_mana') {
+    return manaSource(page, card, zone)
+  }
   const specialType = specialActionType(type)
   if (specialType != null) {
     return visibleActionCard(page, card, zone, specialType)
@@ -1422,7 +1548,7 @@ function castActionLocator(
     `[data-action-key][data-action-type="${ActionType.Cast}"]${altSelector}${abilitySelector}${zoneSelector(zone)}`,
     { hasText: card },
   )
-  return source.or(direct)
+  return zone === 'hand' ? source : source.or(direct)
 }
 
 function exactActionLocator(page: Page, spec: ActionSpec) {
@@ -1471,6 +1597,11 @@ function visiblePlayerCard(page: Page, card: string, zone: string | undefined, s
 }
 
 function visibleActionSource(page: Page, spec: ActionSpec) {
+  if (spec.type === 'activate_mana' && !spec.zone) {
+    return visiblePlayerCard(page, spec.card, undefined).or(
+      zoneLocator(page, 'ours', 'exile', spec.card),
+    )
+  }
   return spec.zone === 'graveyard' || spec.zone === 'exile'
     ? zoneLocator(page, 'ours', spec.zone, spec.card)
     : visiblePlayerCard(page, spec.card, spec.zone)
@@ -1536,60 +1667,6 @@ function zoneLocator(page: Page, side: string, zone: string, card: string) {
     })
   }
   throw new Error(`Unsupported browser acceptance zone: ${side} ${zone}`)
-}
-
-async function zoneCount(page: Page, side: string, zone: string): Promise<number> {
-  if (zone === 'battlefield') {
-    const cards = page.locator(
-      side === 'opponent'
-        ? '[data-zone="battlefield"][data-owner="opponent"] [data-card]'
-        : '[data-zone="battlefield"][data-owner="self"] [data-card]',
-    )
-    return await cards.evaluateAll((elements) =>
-      elements.reduce(
-        (total, element) => total + Number(element.getAttribute('data-pile-count') ?? 1),
-        0,
-      ),
-    )
-  }
-  if (zone === 'hand' && side === 'ours') {
-    return page.locator('[data-zone="hand"][data-owner="self"] [data-card]').count()
-  }
-  if (zone === 'hand' && side === 'opponent') {
-    return Number(
-      (await page
-        .locator('[data-zone="hand"][data-owner="opponent"][data-zone-count]')
-        .getAttribute('data-zone-count')) ?? 0,
-    )
-  }
-  if (zone === 'graveyard' && side === 'ours') {
-    return page.locator('[data-zone="graveyard"][data-owner="self"] [data-card]').count()
-  }
-  if (zone === 'graveyard' && side === 'opponent') {
-    return page.locator('[data-zone="graveyard"][data-owner="opponent"] [data-card]').count()
-  }
-  if (zone === 'exile' && side === 'ours') {
-    return page.locator('[data-zone="exile"][data-owner="self"] [data-card]').count()
-  }
-  if (zone === 'exile' && side === 'opponent') {
-    return page.locator('[data-zone="exile"][data-owner="opponent"] [data-card]').count()
-  }
-  if (zone === 'sideboard' && side === 'ours') {
-    return page.locator('[data-zone="sideboard"][data-owner="self"] [data-card]').count()
-  }
-  throw new Error(`Unsupported browser acceptance zone count: ${side} ${zone}`)
-}
-
-function promptLocator(page: Page, prompt: string) {
-  if (prompt === 'SelectNReq') {
-    return page.locator('[data-prompt="selectN"]')
-  }
-  return page.getByRole('heading', {
-    name:
-      prompt === 'CastingTimeOptionsReq'
-        ? /(?:Choose (?:how to cast|a mode\b|modes\b)|Cast your vote)/
-        : expectedHeading(prompt),
-  })
 }
 
 type BlockAssignment = { blocker: string; attacker: string }
@@ -1699,6 +1776,14 @@ export async function latestAnnotationSeq(page: Page): Promise<number> {
   )
 }
 
+// Scenarios can use a generated name or a disambiguated descriptor name.
+async function annotationCode(page: Page, name: string) {
+  if (Object.hasOwn(AnnotationType, name)) {
+    return AnnotationType[name as keyof typeof AnnotationType]
+  }
+  return page.evaluate((wireName) => window.__greEnumValue('AnnotationType', wireName), name)
+}
+
 export async function annotationSeen(
   page: Page,
   value: unknown,
@@ -1706,10 +1791,7 @@ export async function annotationSeen(
 ): Promise<boolean> {
   const typeName = annotationTypeName(value, 'annotation_seen')
   const expectedDetails = annotationDetails(value, 'annotation_seen')
-  const type = await page.evaluate(
-    (name) => window.__greEnumValue('AnnotationType', name),
-    typeName,
-  )
+  const type = await annotationCode(page, typeName)
   const annotations = await page.evaluate(() => window.__greState?.()?.annotations ?? [])
   return annotations.some(
     (annotation) =>
@@ -1732,10 +1814,7 @@ async function annotationPhaseReached(
   if (!phase) {
     return false
   }
-  const type = await page.evaluate(
-    (name) => window.__greEnumValue('AnnotationType', name),
-    typeName,
-  )
+  const type = await annotationCode(page, typeName)
   const annotations = await page.evaluate(() => window.__greState?.()?.annotations ?? [])
   return annotations.some(
     (annotation) =>
@@ -1822,8 +1901,10 @@ function manaChoiceLabel(value: string): string {
 
 function castingOptionType(value: string): number {
   switch (value) {
+    case 'done':
+      return CastingTimeOptionType.Done
     case 'kicker':
-      return 3
+      return CastingTimeOptionType.Kicker
     case 'additional_cost':
       return 5
     case 'blight':
