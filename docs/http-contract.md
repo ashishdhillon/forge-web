@@ -45,3 +45,19 @@ The suite leaves out the whole-artifact replay upload, which has no browser call
 Static browser-engine assets, downloaded replay bundles and bundled puzzle text
 have separate owners. Deck browser views and placeholder cards remain frontend
 presentation values with their existing normalization and defaults.
+
+## Private tables
+
+On the origin set by `LEYLINE_WEB_FRIENDS_PREVIEW_ORIGIN`, both browsers first
+request `GET /api/friends/status`. It issues or reuses a session cookie scoped
+to `/api/friends` (HttpOnly, SameSite=Lax, Secure on HTTPS). Neither seat needs
+an account. The host creates a table with an empty `POST /api/friends/rooms`.
+A missing browser cookie returns 401. A 201 response contains a random code and
+`expiresAt` as Unix milliseconds. The server returns 409 if the host already
+has a table, 429 for creation limits and 503 at capacity. An empty setting
+leaves the routes unregistered.
+
+`/api/friends/socket/<code>` upgrades the same-origin request using the table
+cookie. Text events have the `FriendRelayEventSchema` shape. The server forwards
+only binary peer packets. See [ADR 010](adr/010-invite-only-tables.md) for the
+packet format, seat assignment, lifetime and disconnect behavior.

@@ -10,7 +10,8 @@ import { LiveMatchMarkers } from './browser-match-marker'
 import { fakeOrigin } from '../testing/live-match-origin'
 import type { GreFrameSink, GreFrameSource } from './gre-frame-source'
 import { availableActions, fullGameState, diffGameState } from '../testing/gre-test-frames'
-import { decodeMessage } from '@engine/wire/gre-proto'
+import { RemoteMatchSource } from './remote-match-source'
+import { decodeMessage, encodeMessage } from '@engine/wire/gre-proto'
 import { BrowserReplayCollector } from '@engine/replay/browser-replay-collector'
 import { deriveLegalActions } from '@engine/state/gre-legal-actions'
 import { applyGsmToTables } from '@engine/state/gre-tables'
@@ -71,6 +72,83 @@ async function freshStore(dependencies: Partial<GreStoreDependencies> = {}) {
   const { offlineGreStore } = await import('../testing/offline-match')
   return offlineGreStore(dependencies)
 }
+
+test('a private guest plays and closes as seat 2 without reporting match data', async () => {
+  let uploads = 0
+  let reports = 0
+  const replayUpload = Object.assign(
+    async () => {
+      uploads++
+      return new Response('')
+    },
+    { preconnect: fetch.preconnect },
+  )
+  const store = await freshStore({
+    replayUpload,
+    report: () => {
+      reports++
+    },
+  })
+  const sent: Uint8Array[] = []
+  let bootstrapped!: () => void
+  const bootstrap = new Promise<void>((resolve) => {
+    bootstrapped = resolve
+  })
+  const source = new RemoteMatchSource((bytes) => {
+    sent.push(bytes)
+    if (sent.length === 2) {
+      bootstrapped()
+    }
+  })
+  store.connectSource(source, {
+    matchId: 'friend-room',
+    privateMatch: true,
+    viewerSeat: 2,
+    fetchCardMeta: async () => new Map(),
+  })
+  await bootstrap
+  const connect = await decodeMessage('ClientToMatchServiceMessage', sent[1]!)
+  const request = await decodeMessage('ClientToMatchDoorConnectRequest', connect.payload!)
+  expect(request.matchId).toBe('friend-room')
+  const gre = await decodeMessage('ClientToGREMessage', request.clientToGreMessageBytes!)
+  expect(gre.systemSeatId).toBe(2)
+  const frame = await encodeMessage('MatchServiceToClientMessage', {
+    greToClientEvent: {
+      greToClientMessages: [fullGameState(1, { turnInfo: { priorityPlayer: 1 } })],
+    },
+  })
+  source.receiveFrame(frame)
+  await source.flush()
+  expect(store.prioritySeatId).toBe(1)
+  await store.concede()
+  const wrapper = await decodeMessage('ClientToMatchServiceMessage', sent[2]!)
+  const concede = await decodeMessage('ClientToGREMessage', wrapper.payload!)
+  expect(concede.systemSeatId).toBe(2)
+
+  source.receiveFrame(Uint8Array.of(0xff))
+  await source.flush()
+  expect(store.errorCount).toBe(1)
+  source.receiveFrame(
+    await encodeMessage('MatchServiceToClientMessage', {
+      greToClientEvent: {
+        greToClientMessages: [
+          fullGameState(2, {
+            gameInfo: { stage: GameStage.GameOver, matchState: MatchState.MatchComplete },
+          }),
+        ],
+      },
+    }),
+  )
+  source.receiveClose()
+  await source.flush()
+  expect(store.gameOver).toBe(true)
+  expect(store.browserReplaySnapshot()).toBeNull()
+  expect(await store.uploadBrowserReplay('report')).toBe(false)
+  expect(store.reportingContext()).toBeUndefined()
+  store.clearSession()
+  expect(reports).toBe(0)
+  expect(uploads).toBe(0)
+})
 
 test('a batch folds every message it carries and publishes exactly once', async () => {
   const store = await freshStore()

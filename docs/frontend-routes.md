@@ -3,9 +3,10 @@
 One React root renders every route. `src/app/main.ts` loads `src/app/mount.tsx`,
 which installs the route resolver and mounts `RouterProvider` and `ShellRoot`.
 `resolveRoute` in `src/app/routes.ts` matches `location.pathname` against its
-`ROUTES` table; `src/shared/router.tsx` owns the router store and `useRouter`, and
-`ShellRoot` dispatches on the resolved route name. Every navigation is
-client-side.
+`ROUTES` table; `src/shared/router.tsx` owns the router store and `useRouter`,
+and `ShellRoot` dispatches on the resolved route name. Entering or leaving a
+private table uses a full page load to isolate recording. For other routes
+navigation is client-side.
 
 ## Routes
 
@@ -15,6 +16,8 @@ client-side.
 | `/about` | `AboutPage` | no | Marketing/info page |
 | `/roadmap` | `RoadmapPage` | no | Curated public feature board; voting needs an account |
 | `/login` | `LoginPage` | no | Login/signup forms, replay backdrop |
+| `/play/friends` | `Friends` | no | Unlisted preview on an enabled origin. Create a table, choose a format and optionally lend a second deck. |
+| `/play/friend#<code>` | `Friends` | no | Claim a seat or reconnect in the same browser. The invite code stays in the fragment. |
 | `/play/game` | `GameSetupRoute` → `GameSetup` | no | Constructed setup: deck, format, opponent; saved decks need an account |
 | `/play/limited` | `LimitedRoute` → `LimitedView` | account | Draft/sealed mode picker, `?mode=draft\|sealed` |
 | `/challenges` | `ChallengesView` | dev | Curated puzzle browser; production returns 404 |
@@ -248,3 +251,12 @@ are provisioned with the ordinary dev seed command.
 ## Curated watch
 
 The landing table and `/watch` play allowlisted complete games from `public/replays/` through `TranscriptFrameSource` and the production board. They do not initialize the browser engine. Each game starts from normal opening hands and plays through its terminal outcome. After a short result dwell, the next game starts automatically. Public viewing has no playback controls, timeline, picker or live-status claim. Card inspection stays available. Playback and pending rotation pause when the page or table is hidden, and stop on unmount. The current matchup's `Play these decks` link opens `/play/game?replay=<known-id>` for a fresh game using those complete decks. The operator file picker, arbitrary `?src` loading and full playback controls remain development-only at `/play/replay`. Exact deck inputs and provenance live in `docs/curated-replays.md`.
+
+## Private tables
+
+The [two-seat runtime](adr/010-invite-only-tables.md) uses the regular desktop
+`GrePlay` board for Commander and Constructed. Each player answers only their
+own decisions. Both can concede, leave or agree on a rematch or swap. The host
+chooses the format again after a deck change. Guest reload can resume a game.
+Closing or reloading the host ends the table. Private tables have no public
+listing, spectator, replay, course, draft or coaching controls.

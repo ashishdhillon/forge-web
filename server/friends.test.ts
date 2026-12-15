@@ -1,0 +1,220 @@
+import { afterEach, expect, setSystemTime, test } from 'bun:test'
+import { FriendRoomSchema } from './contract/wire-schemas.ts'
+import { testServer } from './test/test-support.ts'
+
+const ORIGIN = 'http://127.0.0.1:5173'
+const ROOM_PATH = '/api/friends/rooms'
+const STATUS_PATH = '/api/friends/status'
+let server: ReturnType<typeof testServer>
+
+afterEach(() => {
+  setSystemTime()
+  void server.stop()
+})
+
+function start(origin = ORIGIN) {
+  server = testServer({}, { friendsPreviewOrigin: origin })
+}
+
+async function browserCookie() {
+  const response = await server.request(STATUS_PATH, { headers: { Origin: ORIGIN } })
+  expect(response.status).toBe(200)
+  const session = response.headers.get('Set-Cookie')
+  expect(session).toMatch(
+    /^friend_session=[0-9a-f]{64}; Path=\/api\/friends; HttpOnly; SameSite=Lax$/,
+  )
+  return session!.split(';')[0]!
+}
+
+const invite = (cookie?: string, origin = ORIGIN) =>
+  server.request(ROOM_PATH, {
+    method: 'POST',
+    headers: { Origin: origin, ...(cookie ? { Cookie: cookie } : {}) },
+  })
+
+async function create(codeCookie: string) {
+  const response = await invite(codeCookie)
+  expect(response.status).toBe(201)
+  expect(response.headers.get('Cache-Control')).toBe('no-store')
+  return FriendRoomSchema.parse(await response.json())
+}
+
+function socket(code: string, cookie?: string, origin = ORIGIN) {
+  const url = server.base.replace('http:', 'ws:') + '/api/friends/socket/' + code
+  const ClientWebSocket = WebSocket as unknown as {
+    new (url: string, options: Bun.WebSocketOptions): WebSocket
+  }
+  const ws = new ClientWebSocket(url, {
+    headers: { Origin: origin, ...(cookie ? { Cookie: cookie } : {}) },
+  })
+  ws.binaryType = 'arraybuffer'
+  const messages: Array<ArrayBuffer | string> = []
+  const waiters: Array<(data: ArrayBuffer | string) => void> = []
+  ws.addEventListener('message', ({ data }) => {
+    const waiter = waiters.shift()
+    if (waiter) {
+      waiter(data)
+    } else {
+      messages.push(data)
+    }
+  })
+  return {
+    ws,
+    closed: new Promise<CloseEvent>((resolve) => ws.addEventListener('close', resolve)),
+    async receive() {
+      return (
+        messages.shift() ?? new Promise<ArrayBuffer | string>((resolve) => waiters.push(resolve))
+      )
+    },
+  }
+}
+
+test('the relay is disabled by default', async () => {
+  server = testServer()
+  const status = await server.request(STATUS_PATH, { headers: { Origin: ORIGIN } })
+  expect(status.status).toBe(404)
+  expect(status.headers.has('Set-Cookie')).toBe(false)
+  expect((await invite()).status).toBe(404)
+  expect((await socket('unknown').closed).code).toBe(1002)
+})
+
+test('status issues a stable browser cookie and only the preview origin can use it', async () => {
+  start()
+  const host = new URL(ORIGIN).host
+  const status = await server.request(STATUS_PATH, { headers: { Host: host } })
+  expect(status.status).toBe(200)
+  expect(status.headers.get('Cache-Control')).toBe('no-store')
+  expect(await status.json()).toEqual({ enabled: true })
+  const cookie = status.headers.get('Set-Cookie')!.split(';')[0]!
+  const repeat = await server.request(STATUS_PATH, { headers: { Host: host, Cookie: cookie } })
+  expect(repeat.status).toBe(200)
+  expect(repeat.headers.has('Set-Cookie')).toBe(false)
+  for (const headers of [undefined, { Host: host, Origin: 'http://elsewhere.example' }]) {
+    const denied = await server.request(STATUS_PATH, { headers })
+    expect(denied.status).toBe(404)
+    expect(denied.headers.has('Set-Cookie')).toBe(false)
+  }
+  const account = await server.signIn()
+  expect((await invite()).status).toBe(401)
+  expect((await invite('friend_session=invalid')).status).toBe(401)
+  expect((await invite(account.cookie)).status).toBe(401)
+  expect((await invite(cookie, 'http://elsewhere.example')).status).toBe(403)
+  const room = await create(cookie)
+  expect((await socket(room.code).closed).code).toBe(1002)
+  expect((await socket(room.code, account.cookie).closed).code).toBe(1002)
+  expect((await socket(room.code, cookie, 'http://elsewhere.example').closed).code).toBe(1002)
+  const hostSocket = socket(room.code, cookie)
+  expect(await hostSocket.receive()).toBe('{"type":"ready","role":"host"}')
+  expect((await invite(cookie)).status).toBe(409)
+  hostSocket.ws.close()
+})
+
+test('the browser cookie is Secure when the preview origin uses HTTPS', async () => {
+  const origin = 'https://preview.example'
+  start(origin)
+  const status = await server.request(STATUS_PATH, { headers: { Origin: origin } })
+  expect(status.status).toBe(200)
+  expect(status.headers.get('Set-Cookie')).toMatch(
+    /^friend_session=[0-9a-f]{64}; Path=\/api\/friends; HttpOnly; SameSite=Lax; Secure$/,
+  )
+})
+
+test('caps room creation by browser as well as address', async () => {
+  start()
+  const host = await browserCookie()
+  for (let room = 0; room < 5; room++) {
+    await create(host)
+  }
+  expect((await invite(host)).status).toBe(429)
+  for (let room = 5; room < 30; room++) {
+    await create(await browserCookie())
+  }
+  expect((await invite(await browserCookie())).status).toBe(429)
+})
+
+test('pairs two signed-out browsers, relays binary both ways, and reattaches the original guest', async () => {
+  start()
+  const host = await browserCookie()
+  const guest = await browserCookie()
+  const other = await browserCookie()
+  expect(new Set([host, guest, other]).size).toBe(3)
+  const { code } = await create(host)
+  expect((await socket(code, guest).closed).code).toBe(1002)
+
+  const hosting = socket(code, host)
+  expect(await hosting.receive()).toBe('{"type":"ready","role":"host"}')
+  expect((await socket(code, host).closed).code).toBe(1002)
+  const joining = socket(code, guest)
+  expect(await joining.receive()).toBe('{"type":"ready","role":"guest"}')
+  expect(await joining.receive()).toBe('{"type":"peer-joined"}')
+  expect(await hosting.receive()).toBe('{"type":"peer-joined"}')
+  expect((await socket(code, guest).closed).code).toBe(1002)
+  expect((await socket(code, other).closed).code).toBe(1002)
+
+  const outbound = Uint8Array.of(0, 255, 12)
+  const inbound = Uint8Array.of(255, 0, 19)
+  hosting.ws.send(outbound)
+  joining.ws.send(inbound)
+  expect(await joining.receive()).toEqual(outbound.buffer)
+  expect(await hosting.receive()).toEqual(inbound.buffer)
+  hosting.ws.send(new Uint8Array())
+  expect(await joining.receive()).toEqual(new ArrayBuffer(0))
+
+  joining.ws.send('{"type":"peer-joined"}')
+  expect((await joining.closed).code).toBe(1003)
+  expect(await hosting.receive()).toBe('{"type":"peer-left"}')
+  expect((await socket(code, other).closed).code).toBe(1002)
+  hosting.ws.send(outbound)
+  setSystemTime(Date.now() + 31_000)
+  const rejoining = socket(code, guest)
+  expect(await rejoining.receive()).toBe('{"type":"ready","role":"guest"}')
+  expect(await rejoining.receive()).toBe('{"type":"peer-joined"}')
+  expect(await hosting.receive()).toBe('{"type":"peer-joined"}')
+  hosting.ws.send(inbound)
+  expect(await rejoining.receive()).toEqual(inbound.buffer)
+
+  hosting.ws.close()
+  const close = await rejoining.closed
+  expect(close.code).toBe(4001)
+  expect(close.reason).toBe('Host left')
+  expect((await socket(code, host).closed).code).toBe(1002)
+})
+
+test('rejects a first join at 30 minutes and reconnect at 10 minutes absent', async () => {
+  start()
+  const startTime = Date.now()
+  const host = await browserCookie()
+  const guest = await browserCookie()
+
+  const first = await create(host)
+  expect(first.expiresAt).toBeGreaterThanOrEqual(startTime + 30 * 60_000)
+  const waiting = socket(first.code, host)
+  expect(await waiting.receive()).toBe('{"type":"ready","role":"host"}')
+  setSystemTime(first.expiresAt)
+  expect((await socket(first.code, guest).closed).code).toBe(1002)
+  expect((await waiting.closed).code).toBe(4002)
+
+  const { code, expiresAt } = await create(host)
+  setSystemTime(expiresAt - 1000)
+  const hosting = socket(code, host)
+  expect(await hosting.receive()).toBe('{"type":"ready","role":"host"}')
+  const joining = socket(code, guest)
+  expect(await joining.receive()).toBe('{"type":"ready","role":"guest"}')
+  expect(await hosting.receive()).toBe('{"type":"peer-joined"}')
+  joining.ws.close()
+  expect(await hosting.receive()).toBe('{"type":"peer-left"}')
+  setSystemTime(expiresAt - 1000 + 10 * 60_000)
+  expect((await socket(code, guest).closed).code).toBe(1002)
+  expect(await hosting.receive()).toBe('{"type":"guest-expired"}')
+  hosting.ws.close()
+})
+
+test('rejects a binary message over the relay payload cap', async () => {
+  start()
+  const host = await browserCookie()
+  const { code } = await create(host)
+  const hosting = socket(code, host)
+  expect(await hosting.receive()).toBe('{"type":"ready","role":"host"}')
+  hosting.ws.send(new Uint8Array(1024 * 1024 + 1))
+  expect((await hosting.closed).code).toBe(1006)
+})
