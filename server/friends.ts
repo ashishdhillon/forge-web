@@ -1,6 +1,11 @@
 import type { Server, ServerWebSocket, WebSocketHandler } from 'bun'
 import { randomBytes } from 'node:crypto'
-import type { FriendRelayEvent, FriendRoom } from './contract/wire-schemas.ts'
+import {
+  readHostClose,
+  type FriendHostClose,
+  type FriendRelayEvent,
+  type FriendRoom,
+} from './contract/wire-schemas.ts'
 import { cookie, empty, json, type Routes } from './platform/http.ts'
 import { Logger } from './platform/log.ts'
 import { InMemoryRateLimiter } from './platform/rate-limit.ts'
@@ -258,14 +263,14 @@ export class FriendRelay {
     pong: (socket) => {
       socket.data.lastPong = Date.now()
     },
-    close: (socket) => {
+    close: (socket, code, reason) => {
       const { room, role } = socket.data
       if (room[role] !== socket) {
         return
       }
       room[role] = null
       if (role === 'host') {
-        this.end(room, 'host-left', 4001, 'Host left')
+        this.end(room, 'host-left', 4001, 'Host left', readHostClose(code, reason))
       } else {
         room.guestLeftAt = Date.now()
         if (room.host !== null) {
@@ -374,7 +379,13 @@ export class FriendRelay {
     return { open: this.rooms.size, withGuest }
   }
 
-  private end(room: Room, why: EndReason, code = 4002, reason = 'Room expired') {
+  private end(
+    room: Room,
+    why: EndReason,
+    code = 4002,
+    reason = 'Room expired',
+    said?: FriendHostClose,
+  ) {
     if (!this.rooms.delete(room.code)) {
       return
     }
@@ -386,6 +397,7 @@ export class FriendRelay {
     log.info('Table ended', {
       table: room.logId,
       reason: why,
+      ...said,
       durationS: seconds(Date.now() - room.createdAt),
       guestJoined: room.joins > 0,
       rejoins: Math.max(0, room.joins - 1),

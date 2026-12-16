@@ -38,6 +38,33 @@ async function gameObjectIds(frames: Uint8Array[]) {
   return ids
 }
 
+/**
+ * The relay logs where the host's table was when it closed, from the close reason alone.
+ * Records each socket's close by the page once: forwarding it makes the relay echo the close,
+ * and the route reports that echo as a second page close unless the server side handles it.
+ */
+async function closeReasons(page: Page) {
+  const closes: string[] = []
+  await page.routeWebSocket(/\/api\/friends\/socket\//, (socket) => {
+    const relay = socket.connectToServer()
+    let closed = false
+    socket.onClose((code, reason) => {
+      if (!closed) {
+        closed = true
+        closes.push(`${code} ${reason}`)
+        void relay.close({ code, reason })
+      }
+    })
+    relay.onClose((code, reason) => {
+      if (!closed) {
+        closed = true
+        void socket.close({ code, reason })
+      }
+    })
+  })
+  return closes
+}
+
 for (const entry of ['control', 'deck-box']) {
   const signedIn = entry === 'control'
   test(`the ${entry} entry exposes private tables on Home and Play when ${signedIn ? 'signed in' : 'signed out'}`, async ({
@@ -90,6 +117,7 @@ test('signed-out friends keep private hands through guest reload and agree to ex
       })
     }
   })
+  const hostCloses = await closeReasons(host)
   try {
     await host.goto('/play/friends')
     await host.getByRole('button', { name: /^constructed$/i }).click()
@@ -144,6 +172,33 @@ test('signed-out friends keep private hands through guest reload and agree to ex
     expect(workers.filter((url) => ENGINE_WORKER.test(url))).toEqual([])
     await host.close()
     await expect(guest.getByText('Your friend left the game')).toBeVisible()
+    expect(hostCloses).toEqual(['4000 playing close 2'])
+  } finally {
+    await guest.close()
+  }
+})
+
+test('a host who leaves before the first game tells the relay it left from the lobby', async ({
+  page: host,
+  browser,
+  baseURL,
+}) => {
+  const guest = await browser.newPage({ baseURL })
+  const hostCloses = await closeReasons(host)
+  try {
+    await host.goto('/play/friends')
+    const created = host.waitForResponse((r) => r.url().endsWith('/api/friends/rooms'))
+    await button(host, 'Create invite link').click()
+    const { code } = FriendRoomSchema.parse(await (await created).json())
+    await guest.goto('/play/friend#' + code)
+    await expect(button(guest, 'Join game')).toBeVisible()
+    await expect(
+      host.getByRole('heading', { name: 'Your friend is choosing a deck' }),
+    ).toBeVisible()
+    await button(host, 'Leave table').click()
+    await expect(host.getByRole('heading', { name: 'You left the table' })).toBeVisible()
+    await expect(guest.getByText('Your friend left the game')).toBeVisible()
+    expect(hostCloses).toEqual(['4000 lobby left 0'])
   } finally {
     await guest.close()
   }

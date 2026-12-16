@@ -1,5 +1,11 @@
 import { z } from 'zod'
-import { FriendRelayEventSchema, type FriendRelayEvent } from '@contract/wire-schemas'
+import {
+  FRIEND_HOST_CLOSE,
+  FriendRelayEventSchema,
+  hostCloseReason,
+  type FriendHostClose,
+  type FriendRelayEvent,
+} from '@contract/wire-schemas'
 
 const Format = z.enum(['commander', 'constructed'])
 const Choice = z.enum(['rematch', 'swap'])
@@ -133,10 +139,15 @@ export class FriendLink {
     }
   }
 
-  close() {
+  /** Closes the socket; a host passes where its table was, for the relay's anonymous log. */
+  close(host?: FriendHostClose) {
     window.clearTimeout(this.retry)
     const socket = this.socket
     this.socket = undefined
-    socket?.close(1000)
+    if (host) {
+      socket?.close(FRIEND_HOST_CLOSE, hostCloseReason(host))
+    } else {
+      socket?.close(1000)
+    }
   }
 }
