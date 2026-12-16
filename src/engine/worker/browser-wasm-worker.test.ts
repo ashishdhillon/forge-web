@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import { createContext, runInContext } from 'node:vm'
 import { brotliCompressSync } from 'node:zlib'
 import { workerSource } from '../../../scripts/build/browser-worker-source.mjs'
-import { startStage } from './browser-runtime'
+import { ENGINE_RUNTIME, startStage } from './browser-runtime'
 import type { BrowserFailureStage } from '@shared/observability/analytics'
 import { browserFailureDetails } from '@shared/observability/browser-failure-details'
 
@@ -48,6 +48,12 @@ type Fixture = {
   chunkBytes?: number
   /** Deliver `.br` assets as stored, as a server that sends no `Content-Encoding: br` does. */
   undecodedDelivery?: boolean
+  /**
+   * How the network fails the given request of an asset (0 the first): `drop` loses the
+   * connection after half the body, `stall` stops sending after half until the request is aborted,
+   * `refuse` fails the request, and a number is the status the server answers.
+   */
+  network?: (path: string, request: number) => 'drop' | 'stall' | 'refuse' | number | undefined
 }
 
 async function wasmWorker(options: Fixture = {}) {
@@ -104,6 +110,9 @@ async function wasmWorker(options: Fixture = {}) {
   const transfers: unknown[][] = []
   const calls: unknown[][] = []
   let served = 0
+  const requests: Record<string, number> = {}
+  // The worker's timers, run at once; `delays` records each one's delay.
+  const delays: number[] = []
   const fake: Record<string, unknown> = {
     engine: {
       main: (args: unknown[]) => calls.push(['main', args]),
@@ -145,18 +154,32 @@ async function wasmWorker(options: Fixture = {}) {
     Blob,
     Response,
     ReadableStream,
+    AbortController,
     WebAssembly,
     performance,
-    setTimeout,
+    setTimeout: (handler: () => void, ms: number) => {
+      delays.push(ms)
+      // A stall timer fires only once the body has stopped; give the stream time to stop.
+      return setTimeout(handler, ms >= 10_000 ? 20 : 0)
+    },
     clearTimeout,
     postMessage: (event: WorkerEvent, transfer?: unknown[]) => {
       events.push(event)
       transfers.push(transfer ?? [])
     },
-    fetch: async (url: string) => {
+    fetch: async (url: string, init?: RequestInit) => {
       const asset = assets.find((entry) => entry.url === url)
       if (!asset) {
         return new Response('', { status: 404 })
+      }
+      const request = requests[asset.path] ?? 0
+      requests[asset.path] = request + 1
+      const failure = options.network?.(asset.path, request)
+      if (failure === 'refuse') {
+        throw new TypeError('Failed to fetch')
+      }
+      if (typeof failure === 'number') {
+        return new Response('', { status: failure })
       }
       // The browser decodes a `.br` asset sent with `Content-Encoding: br`.
       const decoded = !options.undecodedDelivery && contents[asset.path]
@@ -166,10 +189,19 @@ async function wasmWorker(options: Fixture = {}) {
       return new Response(
         new ReadableStream({
           start(controller) {
-            for (let offset = 0; offset < bytes.byteLength; offset += size) {
-              controller.enqueue(bytes.slice(offset, offset + size))
+            const end = failure ? bytes.byteLength >> 1 : bytes.byteLength
+            for (let offset = 0; offset < end; offset += size) {
+              controller.enqueue(bytes.slice(offset, Math.min(offset + size, end)))
             }
-            controller.close()
+            if (failure === 'drop') {
+              controller.error(new TypeError('network error'))
+            } else if (failure === 'stall') {
+              init?.signal?.addEventListener('abort', () =>
+                controller.error(new DOMException('The operation was aborted.', 'AbortError')),
+              )
+            } else {
+              controller.close()
+            }
           },
         }),
         decoded ? { headers: { 'Content-Encoding': 'br' } } : undefined,
@@ -241,6 +273,8 @@ async function wasmWorker(options: Fixture = {}) {
     fallback,
     emit,
     served: () => served,
+    requests,
+    delays,
     release,
   }
 }
@@ -675,4 +709,97 @@ test('a failed command names the thrown class whether or not the stack repeats i
         .exceptionClass,
     ).toBe('TypeError')
   }
+})
+
+test('a download the network drops or refuses is fetched again after a pause', async () => {
+  const worker = await wasmWorker({
+    network: (path, request) =>
+      path === 'catalog/cards.bin' ? (['drop', 'refuse'] as const)[request] : undefined,
+  })
+  expect((await worker.initialize())?.result).toBe('catalog-1')
+  expect(worker.requests['catalog/cards.bin']).toBe(3)
+  expect(worker.events.filter((e) => e.event === 'asset-retry').map((e) => e.data)).toEqual([
+    { path: 'catalog/cards.bin', attempt: 1, kind: 'fetch' },
+    { path: 'catalog/cards.bin', attempt: 2, kind: 'fetch' },
+  ])
+  expect(worker.delays).toContain(1_000)
+  expect(worker.delays).toContain(4_000)
+  // The archive the engine receives is whole, not a dropped attempt's half.
+  expect(worker.fake['/str/cards.bin']).toEqual(Array.from(ARCHIVE))
+})
+
+test('a download that stalls is aborted after 15 s without a byte and fetched again', async () => {
+  const worker = await wasmWorker({
+    network: (path, request) =>
+      path === 'wasm/engine-wasm.wasm.br' && request === 0 ? 'stall' : undefined,
+  })
+  expect((await worker.initialize())?.result).toBe('catalog-1')
+  expect(worker.delays).toContain(15_000)
+  expect(worker.events.find((e) => e.event === 'asset-retry')?.data).toEqual({
+    path: 'wasm/engine-wasm.wasm.br',
+    attempt: 1,
+    kind: 'stall',
+  })
+})
+
+test('a download that stalls on every attempt fails the start, naming the stall', async () => {
+  const worker = await wasmWorker({
+    network: (path) => (path === 'catalog/cards.bin' ? 'stall' : undefined),
+  })
+  const error = (await worker.initialize())?.error
+  expect(error?.split('\n', 1)[0]).toBe(
+    'Error: The game download stalled: no data for 15 s (catalog/cards.bin). ' +
+      'Check your connection and start a new game.',
+  )
+  expect(worker.requests['catalog/cards.bin']).toBe(3)
+  // The host does not restart a start that failed this way; the reply says why.
+  expect(worker.events.find((e) => e.event === 'reply')?.data).toMatchObject({ stalled: true })
+  // Three stalls and the pauses between them end before the host's idle deadline would.
+  expect(worker.delays).toEqual(expect.arrayContaining([15_000, 1_000, 4_000]))
+  expect(3 * 15_000 + 1_000 + 4_000).toBeLessThan(ENGINE_RUNTIME.initializationTimeoutMs)
+  worker.send({ type: 'failure-diagnostic' })
+  const diagnostic = worker.events.at(-1)!.data as Record<string, unknown>
+  expect(diagnostic['initializationResources']).toMatchObject({
+    retried: 2,
+    firstFailure: { path: '/catalog/cards.bin', kind: 'stall' },
+  })
+})
+
+test('an answer a retry cannot cure fails at once; a server error is retried', async () => {
+  const missing = await wasmWorker({
+    network: (path) => (path === 'catalog/cards.bin' ? 404 : undefined),
+  })
+  expect((await missing.initialize())?.error).toContain(
+    'Asset download failed: catalog/cards.bin (404)',
+  )
+  expect(missing.requests['catalog/cards.bin']).toBe(1)
+
+  const busy = await wasmWorker({
+    network: (path, request) => (path === 'catalog/cards.bin' && request === 0 ? 503 : undefined),
+  })
+  expect((await busy.initialize())?.result).toBe('catalog-1')
+  expect(busy.events.find((e) => e.event === 'asset-retry')?.data).toEqual({
+    path: 'catalog/cards.bin',
+    attempt: 1,
+    kind: 'http',
+    status: 503,
+  })
+})
+
+test('a download the network fails three times fails the start with the original error', async () => {
+  const refused = await wasmWorker({
+    network: (path) => (path === 'catalog/cards.bin' ? 'refuse' : undefined),
+  })
+  const reply = (await refused.initialize()) as { error?: string; stalled?: boolean }
+  expect(reply.error?.split('\n', 1)[0]).toBe('TypeError: Failed to fetch')
+  expect(reply.stalled).toBeUndefined()
+  expect(refused.requests['catalog/cards.bin']).toBe(3)
+
+  const busy = await wasmWorker({
+    network: (path) => (path === 'catalog/cards.bin' ? 503 : undefined),
+  })
+  expect((await busy.initialize())?.error).toContain(
+    'Asset download failed: catalog/cards.bin (503)',
+  )
+  expect(busy.requests['catalog/cards.bin']).toBe(3)
 })

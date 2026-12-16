@@ -738,6 +738,21 @@ describe('BrowserEngine', () => {
     engine.dispose()
   })
 
+  it('marks a start the worker failed on a stalled download', async () => {
+    const worker = new FakeWorker()
+    worker.failNextInitialize = true
+    worker.initializeFailure = { stalled: true }
+    const engine = new BrowserEngine(
+      () => {},
+      () => worker as unknown as Worker,
+    )
+    const failure = (await engine
+      .createMatch('a', 'b', 42)
+      .catch((error: unknown) => error)) as BrowserEngineFailure
+    expect(failure.diagnostic).toMatchObject({ kind: 'command-error', downloadStalled: true })
+    engine.dispose()
+  })
+
   it('times out an unresponsive worker and can start a fresh game', async () => {
     const first = new FakeWorker()
     first.respond = false
@@ -830,6 +845,9 @@ describe('BrowserEngine', () => {
     expect(diagnostic.commandDeadline).toBe('ceiling')
     expect(lastAccepted).toBeGreaterThan(1000)
     expect(diagnostic.downloadedBytes).toBe(lastAccepted)
+    // Bytes kept arriving until the ceiling fired.
+    expect(diagnostic.downloadIdleMs).toBeGreaterThanOrEqual(0)
+    expect(diagnostic.downloadIdleMs).toBeLessThan(30)
     engine.dispose()
   })
 
@@ -849,6 +867,9 @@ describe('BrowserEngine', () => {
     const { diagnostic } = (await launch) as BrowserEngineFailure
     expect(diagnostic.commandDeadline).toBe('idle')
     expect(diagnostic.downloadedBytes).toBe(2000)
+    // How long the download had been silent: the idle deadline, not the whole start.
+    expect(diagnostic.downloadIdleMs).toBeGreaterThanOrEqual(35)
+    expect(diagnostic.downloadIdleMs).toBeLessThan(80)
     engine.dispose()
   })
 
@@ -865,6 +886,7 @@ describe('BrowserEngine', () => {
       .catch((error: unknown) => error)) as BrowserEngineFailure
     expect(failure.diagnostic.commandDeadline).toBe('idle')
     expect(failure.diagnostic.downloadedBytes).toBe(0)
+    expect(failure.diagnostic.downloadIdleMs).toBeUndefined()
     engine.dispose()
   })
 
@@ -1636,6 +1658,28 @@ it('keeps only release asset paths in initialization resources, through repeated
         },
       },
     })!
+  const stalled = sanitizeBrowserFailureSnapshot({
+    runtime: 'unavailable',
+    initialization: {
+      commandId: 7,
+      generation: 3,
+      releaseId: 'test-release',
+      budgetMs: 180000,
+      marks: [],
+      resources: {
+        started: 5,
+        completed: 4,
+        retried: 2,
+        firstFailure: { path: '/catalog/catalog.zip.br', kind: 'stall', workerElapsedMs: 1 },
+      },
+    },
+  })!
+  expect(stalled.initialization!.resources).toEqual({
+    started: 5,
+    completed: 4,
+    retried: 2,
+    firstFailure: { path: '/catalog/catalog.zip.br', kind: 'stall', workerElapsedMs: 1 },
+  })
   const snapshot = resources({ path: '/catalog/catalog.zip.br' })
   expect(snapshot.initialization!.resources).toEqual({
     started: 5,

@@ -199,8 +199,11 @@ dispatch from one that started and stopped progressing. A failed start also
 carries `failed_stage` (`worker-load`, `manifest`, `module-compile` or
 `catalog-init`); a command deadline carries `command_deadline` (`idle` when it
 received nothing for its budget, `ceiling` when download progress had stretched
-it to its limit) and `downloaded_bytes`, the bytes the attempt received. Error
-reports tag `command_deadline` and `downloaded_bytes`. A launch that a browser
+it to its limit), `downloaded_bytes`, the bytes the attempt received, and
+`download_idle_ms`, how long before the failure the last of them arrived. Error
+reports tag `command_deadline`, `downloaded_bytes` and `download_idle_ms`; their
+initialization resources count the downloads fetched again (`retried`) and name
+a `stall` among first-failure kinds. A launch that a browser
 without the engine's features never starts ends its attempt with `failed` and
 `reason=unsupported`, so it does not read as a player who left. A recovery whose replay cannot continue the saved match,
 without an engine failure, fails with operation `recovery`, kind `replay-error`
@@ -258,9 +261,9 @@ the browser, OS and device.
 
 A failed start restarts once on a fresh worker and module before the player
 sees the stopped panel; meanwhile the progress panel is headed "Starting again".
-A slow download does not restart: a `ceiling` deadline, or an `idle` deadline
-before `runtime-ready`, goes straight to the panel, since a restart downloads
-again from zero. The first failure sends
+A slow download does not restart: a `ceiling` deadline, an `idle` deadline
+before `runtime-ready`, or a download the worker found stalled through its own
+retries goes straight to the panel, since a restart downloads again from zero. The first failure sends
 `auto-retry` with the same failure fields as `failed`, not `failed`, and its own
 error report. The restart keeps the attempt and match ids; every
 `browser-lifecycle` event it sends, `board-ready` and `cancelled` included,
