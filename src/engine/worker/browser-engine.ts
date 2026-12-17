@@ -81,6 +81,8 @@ const FRIEND_INPUT_ENTRY_BYTES = 64
 const MAX_MATCHES_PER_WORKER = 5
 const COMMAND_TIMEOUT_MS = 60_000
 const DIAGNOSTIC_TIMEOUT_MS = 1_000
+// How long past the worker's own compile limit the host waits for its failure reply.
+const COMPILE_REPLY_MARGIN_MS = 15_000
 const HEARTBEAT_INTERVAL_MS = 10_000
 const HEARTBEAT_TIMEOUT_MS = 60_000
 // Busy marks keep a silent engine alive for at most this long without a frame or reply, so an
@@ -185,6 +187,8 @@ export class BrowserEngine implements BrowserMatchHost {
   private downloadedBytes = 0
   /** When the worker last reported download bytes, by Date.now(); null before any. */
   private downloadedAt: number | null = null
+  /** When the current start's module passed its check; its compile limit counts from here. */
+  private moduleVerifiedAt = 0
   private readonly releaseProvider: () => Promise<BrowserRelease>
   private readonly select: (release: BrowserRelease) => EngineRuntimeSelection | null
   private selection: EngineRuntimeSelection | null = null
@@ -342,6 +346,10 @@ export class BrowserEngine implements BrowserMatchHost {
     return this.initializationOverrideMs === undefined
       ? this.selection?.initializationCeilingMs
       : undefined
+  }
+
+  private moduleCompileLimitMs(): number {
+    return this.selection?.moduleCompileLimitMs ?? ENGINE_RUNTIME.moduleCompileLimitMs!
   }
 
   private initializationTimeoutMs(): number {
@@ -529,6 +537,7 @@ export class BrowserEngine implements BrowserMatchHost {
           release,
           generation: this.generation,
           protocol: WORKER_PROTOCOL,
+          moduleCompileLimitMs: this.moduleCompileLimitMs(),
         })
       })
       .then((version) => {
@@ -775,6 +784,19 @@ export class BrowserEngine implements BrowserMatchHost {
       this.commands.downloadProgress()
       return
     }
+    if (data.event === 'module-verified') {
+      this.moduleVerifiedAt = Date.now()
+    }
+    if (data.event === 'module-compiling') {
+      // A worker still compiling may hold the start open to its own limit, plus time for its
+      // failure to arrive, so that failure names the cause rather than a host timeout.
+      this.commands.compileProgress(
+        this.moduleVerifiedAt,
+        this.moduleVerifiedAt + this.moduleCompileLimitMs() + COMPILE_REPLY_MARGIN_MS,
+      )
+      this.onEvent(data)
+      return
+    }
     this.history.initializeMark(data.event, data.data)
     this.recordStage(data)
     this.onEvent(data)
@@ -793,7 +815,7 @@ export class BrowserEngine implements BrowserMatchHost {
           this.failureFor(
             String(data.data['error']),
             operation,
-            'command-error',
+            data.data['compileTimedOut'] === true ? 'compile-timeout' : 'command-error',
             undefined,
             undefined,
             data.data['stalled'] === true ? { downloadStalled: true } : {},
@@ -1014,6 +1036,7 @@ export class BrowserEngine implements BrowserMatchHost {
       'worker-online': 'worker-online',
       initializing: 'initializing',
       'release-ready': 'release-ready',
+      'module-verified': 'module-verified',
       'runtime-ready': 'runtime-ready',
       'facade-ready': 'engine-ready',
       'catalog-download-start': 'catalog-download',
@@ -1078,7 +1101,7 @@ export class BrowserEngine implements BrowserMatchHost {
     if (this.lastStage.startsWith('catalog')) {
       return 'catalog'
     }
-    if (this.lastStage === 'engine-ready') {
+    if (this.lastStage === 'engine-ready' || this.lastStage === 'module-verified') {
       return 'runtime'
     }
     return 'asset'

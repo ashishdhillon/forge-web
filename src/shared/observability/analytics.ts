@@ -122,6 +122,8 @@ export type BrowserFailureKind =
   | 'post-message'
   | 'closed'
   | 'replay-error'
+  /** The browser did not compile and instantiate the verified engine module in time. */
+  | 'compile-timeout'
   | 'unexpected'
 
 export type BrowserFailureStage =
@@ -131,6 +133,8 @@ export type BrowserFailureStage =
   | 'worker-online'
   | 'initializing'
   | 'release-ready'
+  /** The engine module arrived and passed its check; the browser is compiling it. */
+  | 'module-verified'
   | 'runtime-ready'
   | 'engine-ready'
   | 'catalog-download'
@@ -245,6 +249,8 @@ export function trackBrowserLifecycle(
   context: BrowserAnalyticsContext,
   detail: {
     durationMs?: number
+    /** `runtime-ready`: how long the browser took to compile and instantiate the engine module. */
+    compileMs?: number
     /** Total time the page was hidden during the attempt. */
     hiddenMs?: number
     /** The page was hidden when the event was sent. */
@@ -297,6 +303,7 @@ export function trackBrowserLifecycle(
     ...browserContextData(context),
     stage,
     ...(detail.durationMs != null ? { duration_ms: detail.durationMs } : {}),
+    ...(detail.compileMs != null ? { compile_ms: detail.compileMs } : {}),
     ...(detail.reason ? { reason: detail.reason } : {}),
     ...(detail.cold != null ? { cold: detail.cold } : {}),
     ...(detail.operation ? { operation: detail.operation } : {}),

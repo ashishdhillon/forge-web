@@ -522,6 +522,38 @@ it('busy marks hold the board deadline and a long busy wait is tracked', () => {
   }
 })
 
+it('tells the player a slow compile can take minutes and reports how long it took', () => {
+  const navigate = spyOn(router, 'reactNavigate').mockImplementation(() => {})
+  const lifecycle = spyOn(analytics, 'trackBrowserLifecycle').mockImplementation(() => {})
+  const session = sessionStore(null)
+  const internal = session as unknown as {
+    browserPhase: string
+    onBrowserEvent(event: BrowserEngineEvent): void
+  }
+  try {
+    session.startBrowser({
+      gameType: 'commander',
+      seat1Deck: '99 Island',
+      seat2Deck: '99 Mountain',
+      seed: 42,
+    })
+    internal.browserPhase = 'preparing'
+    internal.onBrowserEvent({ event: 'module-verified', at: 0 })
+    expect(session.snapshot().browserStatus).toBe('Preparing the rules engine…')
+    internal.onBrowserEvent({ event: 'module-compiling', data: { elapsedMs: 10_000 }, at: 0 })
+    expect(session.snapshot().browserStatus).toBe(
+      'Preparing the rules engine… This can take a few minutes on this device.',
+    )
+    internal.onBrowserEvent({ event: 'runtime-ready', data: { compileMs: 131_250 }, at: 0 })
+    expect(session.snapshot().browserStatus).toBe('Loading game rules…')
+    const ready = lifecycle.mock.calls.find(([stage]) => stage === 'runtime-ready')!
+    expect(ready[2]).toMatchObject({ compileMs: 131_250 })
+  } finally {
+    lifecycle.mockRestore()
+    navigate.mockRestore()
+  }
+})
+
 it('shows Wasm module progress and reports AI expiries only on their own match', async () => {
   const navigate = spyOn(router, 'reactNavigate').mockImplementation(() => {})
   const lifecycle = spyOn(analytics, 'trackBrowserLifecycle').mockImplementation(() => {})
@@ -617,6 +649,78 @@ it('shows Wasm module progress and reports AI expiries only on their own match',
   } finally {
     session.clear()
     lifecycle.mockRestore()
+    navigate.mockRestore()
+  }
+})
+
+it('a recovery whose engine compiles slowly keeps its budget for the rest', async () => {
+  const navigate = spyOn(router, 'reactNavigate').mockImplementation(() => {})
+  let now = 0
+  let disposed = false
+  const clock = spyOn(performance, 'now').mockImplementation(() => now)
+  // Timers are recorded, not run: the test fires the recovery's abort itself.
+  const timers: Array<{ id: number; handler: () => void; delay: number; cleared: boolean }> = []
+  const set = spyOn(globalThis, 'setTimeout').mockImplementation(((
+    handler: () => void,
+    delay = 0,
+  ) => {
+    const id = 1_000 + timers.length
+    timers.push({ id, handler, delay, cleared: false })
+    return id
+  }) as unknown as typeof setTimeout)
+  const clear = spyOn(globalThis, 'clearTimeout').mockImplementation(((id: number) => {
+    const timer = timers.find((entry) => entry.id === id)
+    if (timer) {
+      timer.cleared = true
+    }
+  }) as unknown as typeof clearTimeout)
+  const live = () => timers.filter((timer) => !timer.cleared && timer.delay >= 100_000)
+  let rejectLaunch: (error: Error) => void = () => {}
+  const engine = {
+    createMatch: () =>
+      new Promise((_resolve, reject) => {
+        rejectLaunch = reject
+      }),
+    dispose: () => {
+      disposed = true
+      rejectLaunch(new Error('Browser engine disposed'))
+    },
+    diagnostics: () => ({ failed: false, disposed }),
+  } as unknown as BrowserEngine
+  const session = sessionStore(null, () => engine)
+  const pending = session as unknown as {
+    browserPhase: string
+    browserRecovery: ReturnType<BrowserReplayCollector['snapshot']>
+    onBrowserEvent(event: BrowserEngineEvent): void
+  }
+  try {
+    session.startBrowser({
+      gameType: 'constructed',
+      seat1Deck: '60 Forest',
+      seat2Deck: '60 Mountain',
+      seed: 42,
+    })
+    pending.browserPhase = 'failed'
+    pending.browserRecovery = new BrowserReplayCollector(session.config!).snapshot('failure')
+    const recovery = session.recoverBrowser()
+    expect(live().map((timer) => timer.delay)).toEqual([240_000])
+    now = 5_000
+    pending.onBrowserEvent({ event: 'module-verified', at: 0 })
+    for (now = 15_000; now <= 205_000; now += 10_000) {
+      pending.onBrowserEvent({ event: 'module-compiling', data: { elapsedMs: now }, at: 0 })
+    }
+    // 200 s of compiling moved the abort from 240 s to 440 s: the one armed timer, set at
+    // 205 s, fires 235 s later, and the 240 s one is gone.
+    expect(live().map((timer) => timer.delay)).toEqual([235_000])
+    now = 440_000
+    live()[0]!.handler()
+    expect(await recovery).toBe(false)
+    expect(session.snapshot().browserError).toBe('Recovery took too long.')
+  } finally {
+    session.clear()
+    clear.mockRestore()
+    set.mockRestore()
+    clock.mockRestore()
     navigate.mockRestore()
   }
 })

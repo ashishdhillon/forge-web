@@ -6,7 +6,16 @@ import type { EngineCall } from './wasm-worker/engine-module'
  * is the worker's own: it loads the module and installs the catalog.
  */
 export type EngineCommandMessages = {
-  initialize: { release: unknown; generation: number; protocol: number }
+  initialize: {
+    release: unknown
+    generation: number
+    protocol: number
+    /**
+     * How long the worker gives the verified module to compile and instantiate. Optional within
+     * protocol 3: a page from before it sends none, and the worker uses ENGINE_RUNTIME's.
+     */
+    moduleCompileLimitMs?: number
+  }
   start: {
     deck1: string
     deck2: string

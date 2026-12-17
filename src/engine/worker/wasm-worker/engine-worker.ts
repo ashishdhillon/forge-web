@@ -17,6 +17,7 @@ import {
   type EngineCommandMessages,
   type EngineCommandType,
 } from '../engine-commands'
+import { ENGINE_RUNTIME } from '../browser-runtime'
 import { assetMatches } from '../release-asset'
 import { instantiateEngine, type EngineFrame, type EngineModule } from './engine-module'
 
@@ -63,6 +64,12 @@ const NULL_BODY_STATUSES = [204, 205, 304]
 const ASSET_RETRY_DELAYS_MS = [1_000, 4_000]
 const ASSET_STALL_MS = 15_000
 const RETRYABLE_STATUSES = [408, 425, 429, 500, 502, 503, 504]
+// Compiling and instantiating the verified module takes a few seconds, or about 20 s on a slow
+// phone. A browser that compiles it with its optimizing tier only (Firefox skips its fast tier on
+// some devices) takes minutes. While it compiles, the worker posts `module-compiling` every
+// MODULE_COMPILE_TICK_MS, which keeps the host's deadline open, and gives up after the limit the
+// host passes in `initialize` (ENGINE_RUNTIME.moduleCompileLimitMs), naming the cause.
+const MODULE_COMPILE_TICK_MS = 10_000
 const nativeFetch = scope.fetch?.bind(globalThis)
 let downloadedBytes = 0
 let progressReportedAt = -Infinity
@@ -79,6 +86,9 @@ let initializationObservation: InitializationObservation | undefined
 
 /** A download that stayed silent through every retry; its reply says `stalled`. */
 class DownloadStall extends Error {}
+
+/** The browser did not compile and instantiate the module in time; its reply says `compileTimedOut`. */
+class ModuleCompileTimeout extends Error {}
 
 /** Failure text whose first line names the error class, also where stacks hold only frames. */
 function errorText(error: unknown): string {
@@ -364,6 +374,12 @@ async function loadEngine(data: CommandMessage): Promise<EngineModule> {
   if (release?.schemaVersion !== 2 || !Array.isArray(release.assets)) {
     throw new Error('Release manifest is incompatible. Refresh and retry.')
   }
+  // A page loaded before the limit existed sends none; it gets this release's own.
+  const requestedLimit = data['moduleCompileLimitMs']
+  const limitMs =
+    Number.isSafeInteger(requestedLimit) && (requestedLimit as number) > 0
+      ? (requestedLimit as number)
+      : ENGINE_RUNTIME.moduleCompileLimitMs!
   await releaseAsset(WORKER_PATH)
   report('release-ready', { releaseId: release.releaseId })
   cardImages = await releaseJson('catalog/card-images.json.br')
@@ -398,9 +414,34 @@ async function loadEngine(data: CommandMessage): Promise<EngineModule> {
     progress()
   })
   progress(true)
-  const module = await instantiateEngine(moduleBytes, runtimeEvent, runtimeFrame)
+  const compileStarted = performance.now()
+  const compileMs = () => Math.round(performance.now() - compileStarted)
+  report('module-verified')
+  let limit: ReturnType<typeof setTimeout> | undefined
+  const tick = setInterval(
+    () => report('module-compiling', { elapsedMs: compileMs() }),
+    MODULE_COMPILE_TICK_MS,
+  )
+  const module = await Promise.race([
+    instantiateEngine(moduleBytes, runtimeEvent, runtimeFrame),
+    new Promise<never>((_, reject) => {
+      limit = setTimeout(
+        () =>
+          reject(
+            new ModuleCompileTimeout(
+              `This browser did not prepare the game engine within ${Math.round(limitMs / 60_000)} ` +
+                'minutes, so games cannot start in it on this device. Try another browser, such as Chrome.',
+            ),
+          ),
+        limitMs,
+      )
+    }),
+  ]).finally(() => {
+    clearTimeout(limit)
+    clearInterval(tick)
+  })
   moduleBytes = null
-  report('runtime-ready')
+  report('runtime-ready', { compileMs: compileMs() })
   initializeMark('facade-ready')
   return module
 }
@@ -568,6 +609,7 @@ async function dispatch(data: CommandMessage, enqueuedAt: number) {
         id: data.id,
         error: message,
         ...(error instanceof DownloadStall ? { stalled: true } : {}),
+        ...(error instanceof ModuleCompileTimeout ? { compileTimedOut: true } : {}),
       })
     } else if (activeMatchId) {
       report('match-error', JSON.stringify([activeMatchId, message]))

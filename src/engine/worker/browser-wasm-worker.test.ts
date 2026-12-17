@@ -4,6 +4,7 @@ import { createContext, runInContext } from 'node:vm'
 import { brotliCompressSync } from 'node:zlib'
 import { workerSource } from '../../../scripts/build/browser-worker-source.mjs'
 import { ENGINE_RUNTIME, startStage } from './browser-runtime'
+import { WORKER_PROTOCOL } from './engine-commands'
 import type { BrowserFailureStage } from '@shared/observability/analytics'
 import { browserFailureDetails } from '@shared/observability/browser-failure-details'
 
@@ -31,6 +32,9 @@ globalThis.TeaVM = {
         throw new WebAssembly.CompileError('expected magic word 00 61 73 6d')
       }
       fake.moduleBytes = bytes.byteLength
+      if (fake.compileHangs) return new Promise(() => {})
+      // A slow compile: done once the worker has reported it twice.
+      while (fake.compileTicks && fake.compileTicks() < 2) await new Promise((r) => setTimeout(r, 1))
       return { exports: fake.engine }
     },
   },
@@ -54,6 +58,10 @@ type Fixture = {
    * `refuse` fails the request, and a number is the status the server answers.
    */
   network?: (path: string, request: number) => 'drop' | 'stall' | 'refuse' | number | undefined
+  /** The loader never settles, as a browser that compiles the module far too slowly. */
+  compileHangs?: boolean
+  /** The loader settles only after the worker's second compile tick, as a slow compile. */
+  compileSlow?: boolean
 }
 
 async function wasmWorker(options: Fixture = {}) {
@@ -114,6 +122,10 @@ async function wasmWorker(options: Fixture = {}) {
   // The worker's timers, run at once; `delays` records each one's delay.
   const delays: number[] = []
   const fake: Record<string, unknown> = {
+    compileHangs: options.compileHangs ?? false,
+    compileTicks: options.compileSlow
+      ? () => events.filter((e) => e.event === 'module-compiling').length
+      : undefined,
     engine: {
       main: (args: unknown[]) => calls.push(['main', args]),
       setListener: (listener: unknown, frames: unknown) => {
@@ -163,6 +175,12 @@ async function wasmWorker(options: Fixture = {}) {
       return setTimeout(handler, ms >= 10_000 ? 20 : 0)
     },
     clearTimeout,
+    // A 10 s interval ticks every 5 ms, so a compile held for a few ticks still ends quickly.
+    setInterval: (handler: () => void, ms: number) => {
+      delays.push(ms)
+      return setInterval(handler, ms >= 10_000 ? 5 : 0)
+    },
+    clearInterval,
     postMessage: (event: WorkerEvent, transfer?: unknown[]) => {
       events.push(event)
       transfers.push(transfer ?? [])
@@ -237,8 +255,16 @@ async function wasmWorker(options: Fixture = {}) {
       },
     },
   }
-  const initialize = async () => {
-    send({ type: 'initialize', id: 1, generation: 1, release, protocol: 3 })
+  const initialize = async (extra: Record<string, unknown> = {}) => {
+    send({
+      type: 'initialize',
+      id: 1,
+      generation: 1,
+      release,
+      protocol: WORKER_PROTOCOL,
+      moduleCompileLimitMs: ENGINE_RUNTIME.moduleCompileLimitMs,
+      ...extra,
+    })
     return settled(1)
   }
   const names = () => events.map((e) => e.event)
@@ -246,6 +272,7 @@ async function wasmWorker(options: Fixture = {}) {
   const stages: Record<string, BrowserFailureStage> = {
     initializing: 'initializing',
     'release-ready': 'release-ready',
+    'module-verified': 'module-verified',
     'runtime-ready': 'runtime-ready',
     'facade-ready': 'engine-ready',
   }
@@ -296,6 +323,7 @@ test('the Wasm worker announces itself and initializes in the contract order', a
     'command-start',
     'initializing',
     'release-ready',
+    'module-verified',
     'runtime-ready',
     'facade-ready',
     'catalog-download-start',
@@ -763,6 +791,69 @@ test('a download that stalls on every attempt fails the start, naming the stall'
     retried: 2,
     firstFailure: { path: '/catalog/cards.bin', kind: 'stall' },
   })
+})
+
+test('a page from before the compile limit still starts; a page of another protocol is refused', async () => {
+  const older = await wasmWorker()
+  expect((await older.initialize({ moduleCompileLimitMs: undefined }))?.result).toBe('catalog-1')
+  expect(older.names()).toContain('runtime-ready')
+  const stale = await wasmWorker()
+  expect((await stale.initialize({ protocol: WORKER_PROTOCOL - 1 }))?.error).toContain(
+    'This page is older than the game engine. Refresh and retry.',
+  )
+  expect(stale.names()).not.toContain('release-ready')
+})
+
+test('a slow compile reports itself until it finishes, and runtime-ready says how long it took', async () => {
+  const worker = await wasmWorker({ compileSlow: true })
+  expect((await worker.initialize())?.error).toBeUndefined()
+  const names = worker.names()
+  const ticks = worker.events.filter((e) => e.event === 'module-compiling')
+  expect(ticks.length).toBeGreaterThanOrEqual(2)
+  expect(names.indexOf('module-verified')).toBeLessThan(names.indexOf('module-compiling'))
+  expect(names.lastIndexOf('module-compiling')).toBeLessThan(names.indexOf('runtime-ready'))
+  expect(typeof (ticks[0]!.data as { elapsedMs: unknown }).elapsedMs).toBe('number')
+  expect(worker.delays).toContain(10_000)
+  const ready = worker.events.find((e) => e.event === 'runtime-ready')!.data as {
+    compileMs: number
+  }
+  expect(Number.isSafeInteger(ready.compileMs)).toBe(true)
+  // The ticks stop with the compile.
+  const count = ticks.length
+  await new Promise((resolve) => setTimeout(resolve, 30))
+  expect(worker.events.filter((e) => e.event === 'module-compiling')).toHaveLength(count)
+})
+
+test('a module the browser does not compile in time fails the start, naming the cause', async () => {
+  const worker = await wasmWorker({ compileHangs: true })
+  const reply = (await worker.initialize()) as { error?: string; compileTimedOut?: boolean }
+  expect(reply.error?.split('\n', 1)[0]).toBe(
+    'Error: This browser did not prepare the game engine within 4 minutes, so games cannot ' +
+      'start in it on this device. Try another browser, such as Chrome.',
+  )
+  // The host classifies the failure and does not restart it.
+  expect(reply.compileTimedOut).toBe(true)
+  expect(worker.names()).not.toContain('runtime-ready')
+  expect(worker.fallback()).toBe('module-compile')
+  expect(worker.delays).toContain(ENGINE_RUNTIME.moduleCompileLimitMs!)
+  worker.send({ type: 'failure-diagnostic' })
+  const diagnostic = worker.events.at(-1)!.data as Record<string, unknown>
+  expect(diagnostic['initializationResources']).toMatchObject({ started: 4, completed: 4 })
+
+  // The worker takes the limit the host passes.
+  const shorter = await wasmWorker({ compileHangs: true })
+  const short = (await shorter.initialize({ moduleCompileLimitMs: 120_000 })) as { error?: string }
+  expect(short.error).toContain('within 2 minutes')
+  expect(shorter.delays).toContain(120_000)
+  expect(shorter.delays).not.toContain(ENGINE_RUNTIME.moduleCompileLimitMs!)
+
+  // A page from before the limit existed sends none and gets ENGINE_RUNTIME's.
+  const older = await wasmWorker({ compileHangs: true })
+  const fallback = (await older.initialize({ moduleCompileLimitMs: undefined })) as {
+    compileTimedOut?: boolean
+  }
+  expect(fallback.compileTimedOut).toBe(true)
+  expect(older.delays).toContain(ENGINE_RUNTIME.moduleCompileLimitMs!)
 })
 
 test('an answer a retry cannot cure fails at once; a server error is retried', async () => {

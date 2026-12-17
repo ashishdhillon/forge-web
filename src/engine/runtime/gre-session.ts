@@ -110,6 +110,9 @@ export const BROWSER_STATUS: Record<string, string> = {
   'engine-recycled': 'Restarting the local engine…',
   initializing: 'Downloading the rules engine…',
   'release-ready': 'Release files verified',
+  'module-verified': 'Preparing the rules engine…',
+  // Sent every 10 s while the browser compiles the engine, so only a slow compile shows it.
+  'module-compiling': 'Preparing the rules engine… This can take a few minutes on this device.',
   'runtime-ready': 'Loading game rules…',
   'facade-ready': 'Rules engine ready',
   'catalog-download-start': 'Downloading card data…',
@@ -125,12 +128,14 @@ const BROWSER_AUTO_RETRY_STATUS = 'Starting again with a fresh engine…'
  * A failed start earns one automatic restart on a fresh worker and module, unless the failure was
  * a slow download: a restart downloads again from zero. That is a deadline that download progress
  * held up to its ceiling, a download the worker found stalled through its own retries, or an idle
- * deadline before the runtime was ready.
+ * deadline before the runtime was ready; or the browser compiled the module too slowly, which a
+ * restart repeats.
  */
 export function startAutoRetryable(diagnostic: BrowserFailureDiagnostic): boolean {
   return !(
     diagnostic.commandDeadline === 'ceiling' ||
     diagnostic.downloadStalled === true ||
+    diagnostic.kind === 'compile-timeout' ||
     (diagnostic.commandDeadline === 'idle' && beforeRuntimeReady(diagnostic.lastStage))
   )
 }
@@ -159,6 +164,12 @@ export class GreSessionStore {
   private pageExits = { matchId: '', hidden: 0, pagehide: false }
   private browserRecovery: TranscriptBundle | null = null
   private browserRecoveryController: AbortController | null = null
+  /** The running recovery's budget, which the time its engine spends compiling does not use. */
+  private browserRecoveryClock: {
+    deadlineAt: number
+    compileFrom: number | null
+    arm: () => void
+  } | null = null
   private browserRecoveryAttempted = false
   private browserRecovered = false
   private readonly browserEngineFactory: BrowserEngineFactory
@@ -433,6 +444,17 @@ export class GreSessionStore {
   }
 
   private onBrowserEvent = (event: BrowserEngineEvent): void => {
+    const recovery = this.browserRecoveryClock
+    if (recovery && (event.event === 'module-verified' || event.event === 'module-compiling')) {
+      // A slow compile (up to ENGINE_RUNTIME.moduleCompileLimitMs) pushes the recovery's
+      // deadline back by the time it took, so recovery keeps its budget for the rest.
+      const now = performance.now()
+      if (recovery.compileFrom != null) {
+        recovery.deadlineAt += now - recovery.compileFrom
+        recovery.arm()
+      }
+      recovery.compileFrom = now
+    }
     if (event.event === 'error') {
       void this.failBrowser(event.data)
       return
@@ -520,8 +542,13 @@ export class GreSessionStore {
       const context = this.browserContext()
       if (stage && context) {
         this.browserLastStage = stage
+        const compileMs =
+          stage === 'runtime-ready' && typeof event.data === 'object' && event.data !== null
+            ? (event.data as { compileMs?: unknown }).compileMs
+            : undefined
         trackBrowserLifecycle(stage, context, {
           durationMs: Math.max(0, Math.round(performance.now() - this.browserStartedAt)),
+          ...(Number.isSafeInteger(compileMs) ? { compileMs: compileMs as number } : {}),
           ...browserWarmupAnalytics(),
         })
       }
@@ -579,10 +606,20 @@ export class GreSessionStore {
     }
     const controller = new AbortController()
     this.browserRecoveryController = controller
-    const timeout = setTimeout(
-      () => controller.abort(new Error('Recovery took too long.')),
-      BROWSER_RECOVERY_TIMEOUT_MS,
-    )
+    let timeout: ReturnType<typeof setTimeout> | undefined
+    const clock = {
+      deadlineAt: performance.now() + BROWSER_RECOVERY_TIMEOUT_MS,
+      compileFrom: null as number | null,
+      arm: () => {
+        clearTimeout(timeout)
+        timeout = setTimeout(
+          () => controller.abort(new Error('Recovery took too long.')),
+          Math.max(0, clock.deadlineAt - performance.now()),
+        )
+      },
+    }
+    clock.arm()
+    this.browserRecoveryClock = clock
     const generation = ++this.browserLaunchGeneration
     this.notify()
     try {
@@ -658,6 +695,9 @@ export class GreSessionStore {
       return false
     } finally {
       clearTimeout(timeout)
+      if (this.browserRecoveryClock === clock) {
+        this.browserRecoveryClock = null
+      }
       if (this.browserRecoveryController === controller) {
         this.browserRecoveryController = null
       }
