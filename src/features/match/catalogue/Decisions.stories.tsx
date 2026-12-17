@@ -15,6 +15,7 @@ import {
 } from './fixtures'
 import { scryBoard } from './scry-fixture'
 import { mulliganBottomBoard } from './mulligan-fixture'
+import { playerTargetBoard } from './player-target-fixture'
 
 type DecisionStoryArgs = {
   case:
@@ -26,6 +27,7 @@ type DecisionStoryArgs = {
     | 'pay for X'
     | 'combat'
     | 'opening hand'
+    | 'player target'
     | 'mulligan bottom'
   castingVariant: CastingVariant
   numericInputVariant: NumericInputVariant
@@ -126,9 +128,11 @@ const meta = {
                   ? combatBoard()
                   : args.case === 'scry'
                     ? scryBoard()
-                    : args.case === 'mulligan bottom'
-                      ? mulliganBottomBoard()
-                      : openingHandBoard()
+                    : args.case === 'player target'
+                      ? playerTargetBoard()
+                      : args.case === 'mulligan bottom'
+                        ? mulliganBottomBoard()
+                        : openingHandBoard()
     return (
       <BoardStory
         board={board}
@@ -214,6 +218,50 @@ export const Targeting: Story = {
       description: {
         story:
           'Is the source clear, are grouped counts legible, and does the selected player stay connected to the stack? Fixture clicks report exact candidates without advancing game state.',
+      },
+    },
+  },
+}
+
+export const PlayerTarget: Story = {
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement)
+    const panel = canvasElement.querySelector<HTMLElement>('[data-prompt="targets"]')!
+    const prompt = within(panel)
+    await waitFor(() => expect(prompt.getByRole('heading')).toHaveFocus())
+    targetControls.choose.mockClear()
+    // A creature is not an offered target: the click says why and chooses nothing.
+    await userEvent.click(
+      within(
+        canvasElement.querySelector<HTMLElement>('[data-zone="battlefield"][data-owner="self"]')!,
+      ).getByRole('button', { name: /Grizzly Bears/ }),
+    )
+    await expect(
+      await prompt.findByText("Grizzly Bears can't be targeted. Choose a player."),
+    ).toBeInTheDocument()
+    await expect(targetControls.choose).not.toHaveBeenCalled()
+    // The player is a control both in the prompt and on the table.
+    await userEvent.click(prompt.getByRole('button', { name: /Opponent/ }))
+    await userEvent.click(canvas.getByRole('button', { name: 'Target opponent' }))
+    await expect(targetControls.choose).toHaveBeenCalledTimes(2)
+    await expect(targetControls.choose.mock.calls[0]).toEqual(targetControls.choose.mock.calls[1])
+    await userEvent.click(
+      within(
+        canvasElement.querySelector<HTMLElement>('[data-zone="battlefield"][data-owner="self"]')!,
+      ).getByRole('button', { name: /Grizzly Bears/ }),
+    )
+    await expect(
+      await prompt.findByText("Grizzly Bears can't be targeted. Choose a player."),
+    ).toBeInTheDocument()
+  },
+  name: 'Player target',
+  args: { case: 'player target' },
+  parameters: {
+    controls: { disable: true },
+    docs: {
+      description: {
+        story:
+          'When only a player can be chosen, does the choice read as a control, both in the prompt and on the opponent portrait?',
       },
     },
   },
