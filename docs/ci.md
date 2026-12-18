@@ -151,8 +151,10 @@ that passed stores `{key, verdict: pass, run}`; a failed gate stores nothing. Wi
 the `Wasm parity gate` step prints `reused verdict from <key>` and ends.
 
 Always fresh: the nightly wide parity (its own workflow, no cache), a `workflow_dispatch`
-of Web CI unless `fresh-engine` is unset (the Leyline pin's dispatch passes no inputs, so it
-builds fresh), and any run whose key step failed. Pull requests and `main` pushes use the cache.
+of Web CI unless `fresh-engine` is unset, and any run whose key step failed. Pull requests,
+`main` pushes and the Leyline pin's dispatch use the cache: the key covers the Leyline and Forge
+pins, so a new pin misses and builds fresh, and only a rebuild on a newer Forge Web main with the
+same pin reuses an entry.
 Entries written by a pull request are visible only to that pull request; `main`'s are visible
 to every branch. An entry is immutable: to drop a bad one, `gh cache delete <key>`.
 
@@ -203,7 +205,9 @@ Pushes by the job token leave the pull request's own Web CI waiting for
 approval, so the workflow dispatches a full Web CI run on the branch instead.
 The pull request's checks omit dispatched runs, so that run's gate job also
 posts its result as a `CI gate` commit status on the head, which satisfies the
-required check. The pull request still shows the unapproved run; leave it. While a run has not finished its gate, the next Leyline
+required check. Each pin run deletes the pull request's runs still waiting for approval
+(`clearHeldRuns`), so none stays in the approval queue past the next pin run, at most about 15
+minutes. While a run has not finished its gate, the next Leyline
 commit waits instead of cancelling it. Once the gate and the test report finish,
 the run's last job dispatches the pin workflow. Any pin run counts a dispatched
 run as finished once its `CI gate` job has completed: a newer Leyline main or
@@ -272,7 +276,8 @@ PR workloads; no measured latency saving is claimed before a current burst sampl
 
 ### Runtime scheduling and cancellation
 
-Six `Runtime (journeys-N)` jobs share every spec of the product, GRE, catalog and engine
+Six `Runtime (journeys-N)` jobs (three on a pull request whose product, GRE and catalog suites
+all run representative cases; the changes job chooses with `ci-lane-count.mjs`) share every spec of the product, GRE, catalog and engine
 suites and the curated replay journeys. `scripts/ci/ci-lanes.mjs` bins whole spec files by
 their measured seconds (`scripts/ci/journey-seconds.json`, from one full run's Playwright
 reports): longest first, into the lightest lane that already runs that suite while it stays
@@ -280,7 +285,10 @@ within an even share, else into the lightest lane. A spec with no measurement co
 seconds. Refresh the file with `node scripts/ci/ci-lanes.mjs measure <run> <timings.json>...`
 when the lanes drift apart. Fewer, fuller lanes pay the per-job setup (checkout, install,
 artifact download, browser) six times instead of thirteen, and each lane still ends before
-the parity gate.
+the parity gate. On a representative pull request most lane time is the engine specs and
+curated replays, which always run in full: over 20 such runs the six lanes summed about 11
+minutes of tests, and the lane holding every engine spec would have taken 9.2 minutes at the
+median and 10.4 at most, within the parity gate's 10.5, on half the runners.
 
 Within a lane each suite runs in turn with its own server, state directory and output
 directory; a failed suite does not stop the next, and the lane fails at the end. Engine
