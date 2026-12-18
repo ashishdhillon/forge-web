@@ -7,6 +7,8 @@ import { expect, test } from 'bun:test'
 import { renderToStaticMarkup } from 'react-dom/server'
 import type { BoardSnapshot } from '@engine/runtime/snapshot'
 import type { LegalAction } from '@engine/state/gre-view-types'
+import type { PromptView } from '@engine/state/gre-prompt-types'
+import { ActionType } from '@engine/generated/gre'
 import { boardView } from '../../board-view'
 import { Card, cardIsPlayable } from '../../../../../shared/cards/Card'
 import { Board, CardActionChooser } from './Board'
@@ -185,9 +187,10 @@ function supportBoard(count: number): BoardSnapshot {
   const landNames = ['Forest', 'Island', 'Plains', 'Mountain']
   const support = (owner?: 'opponent') => [
     ...landNames.slice(0, count).map((name) => land(name, { owner })),
-    ...Array.from({ length: count }, (_, index) =>
-      card('Treasure', { type: 'Artifact — Treasure', tapped: index % 3 === 2, owner }),
-    ),
+    // Distinct names: identical artifacts would share a pile.
+    ...['Treasure', 'Clue', 'Food', 'Map']
+      .slice(0, count)
+      .map((name, index) => card(name, { type: 'Artifact', tapped: index % 3 === 2, owner })),
   ]
   return board({
     battlefield: support(),
@@ -503,4 +506,52 @@ test('phased-out cards retain inspection and counters without stale action or se
   expect(returned).toContain('data-action-types="2"')
   expect(returned).toContain('aria-label="3 Loyalty counters"')
   expect(returned).toContain(`data-instance-id="${visible.instanceId}"`)
+})
+
+test('identical tokens share a pile, and every card the viewer can act on stands alone', () => {
+  const { action, board, card } = createFixture(9200)
+  const soldiers = Array.from({ length: 3 }, () =>
+    card('Soldier', { type: 'Token Creature — Soldier', pt: '1/1' }),
+  )
+  const tiles = (snapshot: BoardSnapshot) => {
+    const html = renderBoard(snapshot)
+    return [...html.matchAll(/data-card="Soldier"[^>]*data-pile-count="(\d+)"/g)].map((match) =>
+      Number(match[1]),
+    )
+  }
+  const mana = soldiers.map((soldier) =>
+    action('Add {W}', { card: soldier, actionType: ActionType.ActivateMana }),
+  )
+  expect(tiles(board({ battlefield: soldiers, legalActions: mana }))).toEqual([3])
+  // A copy offered no mana ability (summoning sick) does not hide the ready ones.
+  expect(tiles(board({ battlefield: soldiers, legalActions: mana.slice(1) }))).toEqual([1, 2])
+  expect(renderBoard(board({ battlefield: soldiers }))).toContain(
+    'aria-description="3 identical cards"',
+  )
+  const activate = action('Activate Soldier', {
+    card: soldiers[1],
+    actionType: ActionType.Activate,
+  })
+  expect(tiles(board({ battlefield: soldiers, legalActions: [...mana, activate] }))).toEqual([2, 1])
+  const targetArrows = [
+    { id: 'shock', kind: 'targetSpec' as const, from: '1', to: String(soldiers[1]!.instanceId) },
+  ]
+  expect(tiles(board({ battlefield: soldiers, targetArrows }))).toEqual([2, 1])
+  // Sources the player is told to tap still pile; the top card carries the hint for the pile.
+  const hinted = {
+    ...board({ battlefield: soldiers, legalActions: mana }),
+    manaSourceHints: soldiers.map((soldier) => soldier.instanceId),
+  }
+  expect(tiles(hinted)).toEqual([3])
+  expect(renderBoard(hinted)).toContain('aria-description="Tap for mana. 3 identical cards"')
+  const attackers = {
+    interactionKey: 1,
+    kind: 'attackers',
+    message: 'DeclareAttackersReq',
+    attackers: soldiers.map((soldier) => ({
+      attackerInstanceId: soldier.instanceId,
+      selected: false,
+    })),
+  } as unknown as PromptView
+  expect(tiles({ ...board({ battlefield: soldiers }), prompt: attackers })).toEqual([1, 1, 1])
 })

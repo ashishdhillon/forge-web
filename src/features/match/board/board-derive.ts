@@ -4,8 +4,10 @@
  * threading four extra card arrays through props.
  */
 
-import type { CardView } from '@engine/state/gre-view-types'
+import { ActionType } from '@engine/generated/gre'
+import type { CardView, LegalAction } from '@engine/state/gre-view-types'
 import type { BoardSnapshot } from '@engine/runtime/snapshot'
+import type { PromptView } from '@engine/state/gre-prompt-types'
 
 export function isLand(card: CardView): boolean {
   return /\bland\b/i.test(card.typeLine ?? '')
@@ -49,22 +51,80 @@ export type Pile = {
 }
 
 /**
- * One pile per card. Creatures differ in ways a pile would hide — counters,
- * auras, damage marked, whether they are attacking.
+ * The facts two permanents must share to sit in one pile: everything the card
+ * shows except its instance. Counters, marked damage, power and toughness,
+ * tapped and phased-out state all differ between members otherwise, and the
+ * pile's top card would no longer tell the truth about the rest.
  */
-export function soloPilesOf(cards: CardView[]): Pile[] {
-  return cards.map((card) => ({ card, members: [card] }))
+export function pileKeyOf(card: CardView): string {
+  const { instanceId: _instanceId, ...visible } = card
+  return JSON.stringify(visible)
+}
+
+/** Battlefield cards the current prompt asks about: attack, block and target candidates. */
+export function promptCandidateIds(prompt: PromptView | null | undefined): Set<number> {
+  switch (prompt?.kind) {
+    case 'targets':
+      return new Set(prompt.candidates.map((candidate) => candidate.targetInstanceId))
+    case 'attackers':
+      return new Set((prompt.attackers ?? []).map((attacker) => attacker.attackerInstanceId))
+    case 'blockers':
+      return new Set(
+        (prompt.blockers ?? []).flatMap((blocker) => [
+          blocker.blockerInstanceId,
+          ...blocker.attackers.map((attacker) => attacker.attackerInstanceId),
+        ]),
+      )
+    default:
+      return new Set()
+  }
+}
+
+const isMana = (action: LegalAction) =>
+  action.actionType === ActionType.ActivateMana || action.actionType === ActionType.FloatMana
+
+/** Cards with an offered action other than a mana ability. */
+export function actionCardIds(actions: readonly LegalAction[]): number[] {
+  return actions.filter((action) => !isMana(action)).map((action) => action.instanceId)
 }
 
 /**
- * Groups identical permanents into piles, by name *and* tapped state so the one
- * card drawn tells the truth about the rest. Anything actionable stays on its
- * own, since a pile would hide which instance an action belongs to. Order
- * follows first appearance.
+ * Each card's offered mana abilities, as part of its pile identity. A pile's top
+ * card still offers its mana ability, and tapping it moves that one card out, as
+ * land piles always did; a copy offered no mana (a summoning-sick creature)
+ * never shares a pile with one that is.
+ */
+export function manaOffersOf(actions: readonly LegalAction[]): Map<number, string> {
+  const offers = new Map<number, string[]>()
+  for (const action of actions.filter(isMana)) {
+    const ids = offers.get(action.instanceId) ?? []
+    // The label carries a chosen colour that no card field shows (one banner set to blue, one to red).
+    ids.push(
+      [
+        action.actionType,
+        action.abilityGrpId,
+        action.manaColor,
+        action.manaCost,
+        action.label,
+      ].join(':'),
+    )
+    offers.set(action.instanceId, ids)
+  }
+  return new Map([...offers].map(([id, ids]) => [id, ids.sort().join(',')]))
+}
+
+/**
+ * Groups identical permanents into piles (see `pileKeyOf`, plus each card's
+ * `manaOffers`). Anything the player can act on stays on its own, since a pile
+ * would hide which instance an action belongs to: a playable card, a card in
+ * combat, a ring-bearer, and every id in `standAlone` (attachment hosts, prompt
+ * candidates, cards with an offered action other than a mana ability, stack
+ * arrow ends). Order follows first appearance.
  */
 export function pilesOf(
   cards: CardView[],
-  attachmentHosts: ReadonlySet<number> = new Set(),
+  standAlone: ReadonlySet<number> = new Set(),
+  manaOffers: ReadonlyMap<number, string> = new Map(),
 ): Pile[] {
   const piles: Pile[] = []
   const byKey = new Map<string, Pile>()
@@ -75,12 +135,13 @@ export function pilesOf(
       card.playableSpell ||
       card.playableActivation ||
       card.attacking ||
+      card.blocked != null ||
+      (card.blocking?.length ?? 0) > 0 ||
       card.ringBearer ||
-      (card.counters?.length ?? 0) > 0 ||
-      attachmentHosts.has(card.instanceId)
+      standAlone.has(card.instanceId)
     const key = actionable
       ? `solo:${card.instanceId}`
-      : `${card.name}|${card.tapped}|${Boolean(card.phasedOut)}`
+      : `${pileKeyOf(card)}|${manaOffers.get(card.instanceId) ?? ''}`
     const existing = byKey.get(key)
     if (existing) {
       existing.members.push(card)

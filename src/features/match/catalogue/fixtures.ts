@@ -236,6 +236,26 @@ export function crowdedBoard(variant: CrowdedVariant = 'hand and stack'): BoardS
   }
 }
 
+/** Five Soldier tokens and three Treasures: identical permanents that share a pile. */
+export function identicalTokensBoard(): BoardSnapshot {
+  const base = midgameBoard()
+  const { card } = createFixture(1500)
+  const soldier = () => card('Soldier', { type: 'Token Creature — Soldier', pt: '1/1' })
+  const treasure = () => card('Treasure', { type: 'Token Artifact — Treasure' })
+  return {
+    ...base,
+    battlefield: [
+      ...base.battlefield.filter((permanent) => /land/i.test(permanent.typeLine)),
+      ...Array.from({ length: 5 }, soldier),
+      ...Array.from({ length: 3 }, treasure),
+    ],
+    stack: [],
+    stackCount: 0,
+    targetArrows: [],
+    legalActions: [],
+  }
+}
+
 export function targetingBoard(): BoardSnapshot {
   const { board, card } = createFixture(2000)
   const goblin = card('Raging Goblin', {
@@ -1096,5 +1116,27 @@ export function unpayableCostBoard(notice: string): BoardSnapshot {
     }),
     actionNotice: notice,
     manaSourceHints: [mountain.instanceId, plains.instanceId],
+  }
+}
+
+/** A refused payment with three identical untapped Plains offered for mana: one hinted pile. */
+export function unpayableCostPileBoard(notice: string): BoardSnapshot {
+  const { action, board, card, land } = createFixture(4100)
+  const helix = card('Lightning Helix', { mana: '{R}{W}', type: 'Instant', playable: true })
+  const plains = [land('Plains'), land('Plains'), land('Plains')]
+  return {
+    ...board({
+      hand: [helix],
+      battlefield: [...plains, card('Grizzly Bears', { pt: '2/2', type: 'Creature — Bear' })],
+      opponentBattlefield: [card('Serra Angel', { pt: '4/4', owner: 'opponent' })],
+      legalActions: [
+        action('Cast Lightning Helix', { card: helix }),
+        ...plains.map((source) =>
+          action('Use Plains', { card: source, actionType: ActionType.ActivateMana }),
+        ),
+      ],
+    }),
+    actionNotice: notice,
+    manaSourceHints: plains.map((source) => source.instanceId),
   }
 }
