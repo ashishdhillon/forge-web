@@ -12,18 +12,14 @@ import {
   dailyBrowserChallengePath,
   nextBrowserChallenge,
 } from './browser-challenges'
-import { PuzzleRating } from './PuzzleRating'
-import { getPuzzle, listPuzzles } from './puzzle-api'
 import { markDailyPuzzleComplete } from './daily-progress'
 import styles from './BrowserChallenge.module.css'
-
-type Position = { id: string; name: string; objective: string; turns: number; generated: boolean }
 
 export function BrowserChallenge({ challengeId }: { challengeId: string }) {
   const session = useGreSessionSnapshot()
   const board = useBoardSnapshot()
   const { navigate } = useRouter()
-  const [position, setPosition] = useState<Position | null>(null)
+  const [position, setPosition] = useState<ReturnType<typeof browserChallenge> | null>(null)
   const [failure, setFailure] = useState('')
   const [loadAttempt, setLoadAttempt] = useState(0)
   useEffect(() => {
@@ -40,65 +36,43 @@ export function BrowserChallenge({ challengeId }: { challengeId: string }) {
     setPosition(null)
     async function openPosition(): Promise<void> {
       if (challengeId === 'random') {
-        const pool = await listPuzzles(controller.signal).catch(() => [])
-        const other = pool.filter((puzzle) => puzzle.id !== greSession.config?.challengeId)
-        const picked = other[Math.floor(Math.random() * other.length)]
+        // The next bundled challenge after the one just played, or today's.
         const previous = greSession.config?.challengeId
-        const fallback =
+        navigate(
           previous && browserChallenge(previous)
             ? browserChallengePath(nextBrowserChallenge(previous).id)
-            : dailyBrowserChallengePath()
-        if (!controller.signal.aborted) {
-          navigate(picked ? browserChallengePath(picked.id) : fallback)
-        }
+            : dailyBrowserChallengePath(),
+        )
         return
       }
 
       const fixed = browserChallenge(challengeId)
-      let text: string
-      let chosen: Position
-      if (fixed) {
-        const response = await fetch(`/challenges/${challengeId}.pzl`, {
-          signal: controller.signal,
-        })
-        if (!response.ok) {
-          throw new Error('The challenge could not be loaded.')
-        }
-        text = await response.text()
-        chosen = {
-          id: fixed.id,
-          name: fixed.name,
-          objective: fixed.objective,
-          turns: fixed.turns,
-          generated: false,
-        }
-      } else {
-        const puzzle = await getPuzzle(challengeId, controller.signal)
-        text = puzzle.text
-        chosen = {
-          id: puzzle.id,
-          name: puzzle.title,
-          objective: 'Win this turn.',
-          turns: 1,
-          generated: true,
-        }
+      if (!fixed) {
+        throw new Error('This puzzle is no longer available.')
       }
+      const response = await fetch(`/challenges/${challengeId}.pzl`, {
+        signal: controller.signal,
+      })
+      if (!response.ok) {
+        throw new Error('The challenge could not be loaded.')
+      }
+      const text = await response.text()
       if (!text.trim()) {
         throw new Error('The challenge is empty.')
       }
       if (controller.signal.aborted) {
         return
       }
-      setPosition(chosen)
-      telemetry.track('challenge_opened', fixed ? challengeId : 'generated')
+      setPosition(fixed)
+      telemetry.track('challenge_opened', challengeId)
       greSession.startBrowser(
         {
           gameType: 'puzzle',
-          challengeId: chosen.id,
+          challengeId: fixed.id,
           puzzleText: text,
-          label: chosen.name,
-          objective: chosen.objective,
-          turnLimit: chosen.turns,
+          label: fixed.name,
+          objective: fixed.objective,
+          turnLimit: fixed.turns,
           returnPath: browserChallengePath('random'),
         },
         false,
@@ -113,8 +87,13 @@ export function BrowserChallenge({ challengeId }: { challengeId: string }) {
     return () => controller.abort()
   }, [challengeId, loadAttempt, navigate])
 
+  /** The bundled challenge after this one; from an id that is not bundled, the random route. */
   function nextChallenge(): void {
-    navigate(browserChallengePath('random'))
+    navigate(
+      browserChallengePath(
+        browserChallenge(challengeId) ? nextBrowserChallenge(challengeId).id : 'random',
+      ),
+    )
   }
 
   const outcome =
@@ -134,8 +113,8 @@ export function BrowserChallenge({ challengeId }: { challengeId: string }) {
           <div role="alert">
             <p>{failure}</p>
             <Button onClick={() => setLoadAttempt((value) => value + 1)}>Try again</Button>
-            <Button variant="secondary" onClick={() => navigate(browserChallengePath('random'))}>
-              Choose from the pool
+            <Button variant="secondary" onClick={nextChallenge}>
+              Another challenge
             </Button>
           </div>
         ) : (
@@ -163,18 +142,9 @@ export function BrowserChallenge({ challengeId }: { challengeId: string }) {
         }
         backLabel={isDailyChallenge && outcome === 'win' ? 'Done for today' : 'Another challenge'}
         onPlayAgain={() => {
-          telemetry.track('challenge_restart', position.generated ? 'generated' : challengeId)
+          telemetry.track('challenge_restart', challengeId)
           return greSession.playAgain()
         }}
-        outcomeExtra={
-          position.generated && (outcome === 'win' || outcome === 'loss') ? (
-            <PuzzleRating
-              key={session.launchKey}
-              puzzleId={position.id}
-              outcome={outcome === 'win' ? 'won' : 'lost'}
-            />
-          ) : undefined
-        }
         fullGameHref="/play/game"
       />
     </div>
