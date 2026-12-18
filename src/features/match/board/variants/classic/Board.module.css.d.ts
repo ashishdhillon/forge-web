@@ -24,6 +24,8 @@ declare const styles: {
   readonly "emblemTiles": string
   readonly "handGroup": string
   readonly "handShelf": string
+  readonly "kindColumns": string
+  readonly "kindGroup": string
   readonly "landGroup": string
   readonly "landLane": string
   readonly "lane": string
@@ -65,6 +67,7 @@ declare const styles: {
   readonly "targetSelected": string
   readonly "thinking": string
   readonly "thinkingMark": string
+  readonly "tsx": string
   readonly "zone": string
   readonly "zones": string
 }

@@ -8,7 +8,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import type { BoardSnapshot } from '@engine/runtime/snapshot'
 import type { LegalAction } from '@engine/state/gre-view-types'
 import type { PromptView } from '@engine/state/gre-prompt-types'
-import { ActionType } from '@engine/generated/gre'
+import { ActionType, GameObjectType } from '@engine/generated/gre'
 import { boardView } from '../../board-view'
 import { Card, cardIsPlayable } from '../../../../../shared/cards/Card'
 import { Board, CardActionChooser } from './Board'
@@ -318,6 +318,32 @@ test('support lanes compact into two rows after three piles', () => {
   const compact = renderBoard(supportBoard(4))
   expect(compact).toContain('data-piles="4"')
   expect(compact.match(/--support-card-max:/g)).toHaveLength(4)
+})
+
+test('support kinds get their own columns only in the room a short land row leaves', () => {
+  const { board, card, land } = createFixture(9200)
+  const mixed = (lands: number, fourth = card('Pithing Needle', { type: 'Artifact' })) =>
+    renderBoard(
+      board({
+        battlefield: [
+          ...['Forest', 'Island', 'Plains', 'Mountain'].slice(0, lands).map((name) => land(name)),
+          card('Liliana of the Veil', { type: 'Legendary Planeswalker — Liliana' }),
+          card('Ghostly Prison', { type: 'Enchantment' }),
+          card('Mind Stone', { type: 'Artifact' }),
+          fourth,
+        ],
+      }),
+    )
+  expect(mixed(3)).toContain('--support-kind-max')
+  // Four single-pile kinds would take four columns where one grid takes two.
+  const treasure = {
+    ...card('Treasure', { type: 'Token Artifact — Treasure' }),
+    objectType: GameObjectType.Token,
+  }
+  expect(mixed(3, treasure)).not.toContain('--support-kind-max')
+  // Four land piles leave the fixed share: a column per kind would shrink the cards, so one grid.
+  expect(mixed(4)).not.toContain('--support-kind-max')
+  expect(mixed(4)).toContain('--support-card-max:calc(28cqw / 2 - 8px)')
 })
 
 test('same board renders cross-controller attachments once and keeps equipment action identity', () => {
