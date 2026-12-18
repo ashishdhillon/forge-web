@@ -75,6 +75,13 @@ let downloadedBytes = 0
 let progressReportedAt = -Infinity
 
 let engine: EngineModule | null = null
+// Set once `initialize` has installed the catalog. From then on, `metadata` sent while a queued
+// command executes skips the queue; on an idle queue it runs as a queued command, so the page
+// times it, busy marks included, like any other.
+let catalogReady = false
+let executing = false
+// Lookups that skipped the queue and are not yet answered.
+const lookups = new Map<CommandMessage, { answered: Promise<void>; enqueuedAt: number }>()
 let commandQueue = Promise.resolve()
 let activeMatchId: string | null = null
 // The match `start` is launching, before it answers and becomes the active match.
@@ -533,8 +540,11 @@ async function execute(data: CommandMessage): Promise<unknown> {
         retried: 0,
       }
       initializeMark('initializing')
+      catalogReady = false
       engine = await loadEngine(data)
-      return installCatalog(engine)
+      const version = await installCatalog(engine)
+      catalogReady = true
+      return version
     }
     case 'start': {
       const message = data as unknown as EngineCommandMessages['start']
@@ -587,6 +597,26 @@ async function execute(data: CommandMessage): Promise<unknown> {
   }
 }
 
+/**
+ * Answers `metadata` beside the queue. It posts no `command-start`, which names the one queued
+ * command executing, and leaves that command's engine error alone. A lookup still unanswered when
+ * that command ends is started then (`startLateLookups`).
+ */
+async function answerMetadata(data: CommandMessage) {
+  const queuedError = commandError
+  try {
+    report('reply', { id: data.id, result: await execute(data) })
+  } catch (error) {
+    // An engine error raised during the lookup is its own; hand the slot back unless the queued
+    // command has written to it since.
+    const own = commandError === queuedError ? null : commandError
+    report('reply', { id: data.id, error: String(own ?? errorText(error)) })
+    if (own !== null && commandError === own) {
+      commandError = queuedError
+    }
+  }
+}
+
 async function dispatch(data: CommandMessage, enqueuedAt: number) {
   if (data.id != null) {
     report('command-start', {
@@ -596,6 +626,7 @@ async function dispatch(data: CommandMessage, enqueuedAt: number) {
     })
   }
   commandError = null
+  executing = true
   try {
     const result = await execute(data)
     if (data.id != null) {
@@ -616,6 +647,24 @@ async function dispatch(data: CommandMessage, enqueuedAt: number) {
     } else {
       report('command-error', { type: data.type, message })
     }
+  } finally {
+    executing = false
+  }
+  await startLateLookups()
+}
+
+/**
+ * Lookups that skipped the queue and outlived its command become the executing command, one
+ * after another, before the next queued one starts, so the page times each as it would any other.
+ */
+async function startLateLookups() {
+  for (const [data, { answered, enqueuedAt }] of [...lookups]) {
+    report('command-start', {
+      id: data.id,
+      type: data.type,
+      queueDurationMs: Math.max(0, Math.round(performance.now() - enqueuedAt)),
+    })
+    await answered
   }
 }
 
@@ -641,5 +690,12 @@ scope.onmessage = ({ data }) => {
     return
   }
   const enqueuedAt = performance.now()
+  if (message?.type === 'metadata' && catalogReady && executing) {
+    // A catalog lookup need not wait for the active receive, which may last a whole AI turn.
+    const lookup = data as CommandMessage
+    const answered = answerMetadata(lookup).finally(() => lookups.delete(lookup))
+    lookups.set(lookup, { answered, enqueuedAt })
+    return
+  }
   commandQueue = commandQueue.then(() => dispatch(data as CommandMessage, enqueuedAt))
 }
