@@ -67,6 +67,10 @@ export function cardView(
         : (meta?.rulesText ?? ''),
     ...(abilityModes?.length ? { abilityModes } : {}),
     imageUrl: meta?.imageUrl ?? sourceMeta?.imageUrl ?? '',
+    // A face-down card is a placeholder by design: its identity never loads.
+    ...(object.type !== GameObjectType.Ability && grpId > 0 && !meta && !object.isFacedown
+      ? { detailsPending: true }
+      : {}),
     faceDown: object.isFacedown === true,
     ...(object.isCopy === true ? { copy: true } : {}),
     ...(object.damage ? { damage: object.damage } : {}),
