@@ -42,6 +42,7 @@ import { CardPreview } from '../../CardPreview'
 import { TurnBanner } from '../../TurnBanner'
 import { CombatSummary } from '../../CombatSummary'
 import { HandFan } from '../../HandFan'
+import { OpponentPlay, useOpponentPlay } from '../../OpponentPlay'
 import { NonHandActionRail, nonHandActionEntries } from '../../NonHandActionRail'
 import { OppHandFan } from '../../OppHandFan'
 import { PhaseRail } from '../../PhaseRail'
@@ -267,6 +268,12 @@ export function Board({
       ...board.hand,
     ],
     !interactive,
+  )
+  const opponentPlay = useOpponentPlay(
+    board.stack,
+    board.viewerSeatId,
+    visibleStack.length > 0 && !board.prompt,
+    hoveredCard != null,
   )
   const yourTurn = board.activeSeatId === board.viewerSeatId
   const nonHandEntries = nonHandActionEntries(board)
@@ -997,6 +1004,12 @@ export function Board({
         <TurnBanner turnNumber={board.turnNumber} yours={yourTurn} />
       )}
       <CardPreview card={hoveredCard} hideCardArt={view.hideCardArt} replay={replay} />
+      {interactive && !replay && !hoveredCard && !board.prompt && !view.hideStack && (
+        <OpponentPlay
+          card={opponentPlay}
+          targets={opponentPlay ? stackTargets.get(opponentPlay.instanceId) : undefined}
+        />
+      )}
       {interactive && !board.gameOver && !board.prompt && (
         <div className={cx(styles.priorityStatus, thinking && styles.thinking)} role="status">
           {thinking && <span className={styles.thinkingMark} aria-hidden="true" />}

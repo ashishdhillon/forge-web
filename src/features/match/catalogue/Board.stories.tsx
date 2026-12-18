@@ -7,6 +7,7 @@ import { HOLD_MS } from '../board/hold-to-inspect'
 import { TURN_BANNER_MS } from '../board/TurnBanner'
 import { BoardStory } from './BoardStory'
 import { unpayableCostNotice } from '@engine/runtime/action-notice'
+import { OPPONENT_PLAY_HOLD_MS } from '../board/OpponentPlay'
 import {
   crowdedBoard,
   identicalTokensBoard,
@@ -183,6 +184,95 @@ export const Midgame: Story = {
       },
     },
   },
+}
+
+export const OpponentPlay: Story = {
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement)
+    // It fades in; wait out the entrance rather than read its first frame.
+    await waitFor(() =>
+      expect(canvas.getByRole('status', { name: 'Opponent cast Opt' })).toBeVisible(),
+    )
+    // Reduced motion drops the entrance.
+    const spotlight = canvasElement.querySelector<HTMLElement>('[data-opponent-play]')!
+    const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    await expect(getComputedStyle(spotlight).animationName === 'none').toBe(reduced)
+  },
+  parameters: {
+    controls: { disable: true },
+    modes: { 'reduced motion': { prefersReducedMotion: 'reduce' } },
+    docs: {
+      description: {
+        story:
+          "The opponent's newest spell or ability, large in the middle of the table while it waits on the player's answer, and for a moment when it resolves at once.",
+      },
+    },
+  },
+}
+
+export const OpponentPlayGivesWay: Story = {
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement)
+    // It fades in; wait out the entrance rather than read its first frame.
+    await waitFor(() =>
+      expect(canvas.getByRole('status', { name: 'Opponent cast Opt' })).toBeVisible(),
+    )
+    const bolt = canvasElement.querySelector<HTMLElement>('[data-card="Lightning Bolt"]')!
+    await userEvent.hover(bolt)
+    await userEvent.unhover(bolt)
+    // Pointing at any card dismisses it for good; the stack rail still lists the play.
+    await waitFor(() => expect(canvasElement.querySelector('[data-opponent-play]')).toBeNull())
+    await expect(canvas.getByRole('complementary', { name: 'Stack' })).toHaveTextContent('Opt')
+  },
+  parameters: { controls: { disable: true } },
+}
+
+export const OpponentPlayInReplay: Story = {
+  render: (args) => <BoardStory board={midgameBoard()} onLegalAction={args.onLegalAction} replay />,
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement)
+    await waitFor(() =>
+      expect(canvas.getByRole('complementary', { name: 'Stack' })).toHaveTextContent('Opt'),
+    )
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    await expect(canvasElement.querySelector('[data-opponent-play]')).toBeNull()
+  },
+  parameters: {
+    controls: { disable: true },
+    docs: {
+      description: {
+        story: "A replay lists the opponent's play in the stack rail only, never large mid-table.",
+      },
+    },
+  },
+}
+
+export const OpponentPlayHolds: Story = {
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement)
+    await waitFor(() =>
+      expect(canvas.getByRole('status', { name: 'Opponent cast Opt' })).toBeVisible(),
+    )
+    // While it waits on the player's answer it outlasts the hold that a play resolving at once gets.
+    await new Promise((resolve) => setTimeout(resolve, OPPONENT_PLAY_HOLD_MS + 400))
+    await expect(canvas.getByRole('status', { name: 'Opponent cast Opt' })).toBeVisible()
+  },
+  parameters: { controls: { disable: true } },
+}
+
+export const OpponentPlayWhileSpectating: Story = {
+  render: (args) => (
+    <BoardStory board={midgameBoard()} onLegalAction={args.onLegalAction} interactive={false} />
+  ),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement)
+    await waitFor(() =>
+      expect(canvas.getByRole('complementary', { name: 'Stack' })).toHaveTextContent('Opt'),
+    )
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    await expect(canvasElement.querySelector('[data-opponent-play]')).toBeNull()
+  },
+  parameters: { controls: { disable: true } },
 }
 
 export const RefusedDrop: Story = {
