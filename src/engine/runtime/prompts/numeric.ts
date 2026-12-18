@@ -39,11 +39,24 @@ function next(req: NumericInputReq, current: number, direction: -1 | 1): number 
   return null
 }
 
+/** The engine's instruction names an effect amount; without one, an X or an amount for the source. */
+function numericLabel(req: NumericInputReq, source: string): string {
+  const what = req.numericInputType === NumericInputType.ChooseAnyAmount ? 'an amount' : 'X'
+  return source ? `Choose ${what} for ${source}` : `Choose ${what}`
+}
+
 export function numericPrompt(message: GREToClientMessage): PromptFamily | null {
   const req = message.numericInputReq
-  if (!req || req.numericInputType !== NumericInputType.ChooseX) {
+  if (
+    !req ||
+    (req.numericInputType !== NumericInputType.ChooseX &&
+      req.numericInputType !== NumericInputType.ChooseAnyAmount)
+  ) {
     return null
   }
+  const instruction = message.prompt?.parameters?.find(
+    (parameter) => parameter.parameterName === 'instruction',
+  )?.stringValue
   const min = req.minValue ?? 0
   let value = allowed(req, min) ? min : (next(req, min, 1) ?? min)
   return {
@@ -60,11 +73,12 @@ export function numericPrompt(message: GREToClientMessage): PromptFamily | null 
       const view: NumericPromptView = {
         kind: 'numericInput',
         interactionKey,
-        message: source ? `Choose X for ${source}` : 'Choose X',
+        message: instruction ?? numericLabel(req, source),
         numericValue: value,
         numericMin: min,
         numericMax: req.maxValue ?? 0,
         numericStep: Math.max(1, req.stepSize ?? 0),
+        ...(req.numericInputType === NumericInputType.ChooseAnyAmount && { numericAmount: true }),
         decrementEnabled: next(req, value, -1) != null,
         incrementEnabled: next(req, value, 1) != null,
         canSubmit: allowed(req, value),
@@ -105,8 +119,11 @@ export function numericPrompt(message: GREToClientMessage): PromptFamily | null 
 
 export function numericInstruction(prompt: NumericPromptView): string {
   if (prompt.waiting) {
-    return 'Waiting for the game to confirm X.'
+    return prompt.numericAmount
+      ? 'Waiting for the game to confirm the amount.'
+      : 'Waiting for the game to confirm X.'
   }
   const upperBound = prompt.numericMax === 2_147_483_647 ? 'or more' : `to ${prompt.numericMax}`
-  return `Choose X from ${prompt.numericMin} ${upperBound}. Use minus and plus to change the amount.`
+  const what = prompt.numericAmount ? 'an amount' : 'X'
+  return `Choose ${what} from ${prompt.numericMin} ${upperBound}. Use minus and plus to change the amount.`
 }
