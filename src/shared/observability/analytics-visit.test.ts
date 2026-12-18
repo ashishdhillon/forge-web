@@ -113,10 +113,8 @@ test('the browser session that created the device stays its first across reloads
   expect(firstDeviceSession(sessionStorage)).toBe(false)
 })
 
-test('visit-start carries entry_variant only when one is reported', () => {
+test('visit-start no longer reports an entry variant', () => {
   const events = page('/', new Map())
-  trackVisitStart(() => 'deck-box')
-  trackVisitStart(() => null)
-  expect(events[0]?.data).toMatchObject({ entry_variant: 'deck-box' })
-  expect(events[1]?.data).not.toHaveProperty('entry_variant')
+  trackVisitStart()
+  expect(events[0]?.data).not.toHaveProperty('entry_variant')
 })
