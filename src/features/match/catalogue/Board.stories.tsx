@@ -1,8 +1,10 @@
 import type { Meta, StoryObj } from '@storybook/react-vite'
 import { expect, fireEvent, fn, screen, userEvent, waitFor, within } from 'storybook/test'
+import { useEffect, useState } from 'react'
 import type { BoardSnapshot } from '@engine/runtime/snapshot'
 import { STALE_ACTION_NOTICE } from '@engine/runtime/action-notice'
 import { HOLD_MS } from '../board/hold-to-inspect'
+import { TURN_BANNER_MS } from '../board/TurnBanner'
 import { BoardStory } from './BoardStory'
 import { unpayableCostNotice } from '@engine/runtime/action-notice'
 import {
@@ -417,6 +419,78 @@ export const RefusedPayment: Story = {
       description: {
         story:
           'After a refused automatic payment, can a new player see which cards to tap and that the spell must be chosen again?',
+      },
+    },
+  },
+}
+
+/** Midgame at the start of a turn: nothing waits on the stack. */
+function turnStartBoard(): BoardSnapshot {
+  return { ...midgameBoard(), stack: [], stackCount: 0, targetArrows: [] }
+}
+
+/** The opponent's turn 5 ends and the player's turn 6 begins while the board is open. */
+function TurnStartStory({
+  onLegalAction,
+  replay = false,
+}: {
+  onLegalAction: BoardStoryArgs['onLegalAction']
+  replay?: boolean
+}) {
+  const [board, setBoard] = useState<BoardSnapshot>(() => {
+    const start = turnStartBoard()
+    return { ...start, turnNumber: 5, activeSeatId: start.opponentSeatId, legalActions: [] }
+  })
+  useEffect(() => setBoard(turnStartBoard()), [])
+  return <BoardStory board={board} onLegalAction={onLegalAction} replay={replay} />
+}
+
+export const TurnStart: Story = {
+  render: (args) => <TurnStartStory onLegalAction={args.onLegalAction} />,
+  play: async ({ canvasElement }) => {
+    await waitFor(() =>
+      expect(canvasElement.querySelector('[data-yours="true"]')).toHaveTextContent(
+        'Your turnTurn 6',
+      ),
+    )
+    const banner = canvasElement.querySelector<HTMLElement>('[data-yours="true"]')!
+    await expect(getComputedStyle(banner).pointerEvents).toBe('none')
+    // Reduced motion drops the fade; the band still goes when its time is up.
+    const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    await expect(getComputedStyle(banner).animationName === 'none').toBe(reduced)
+    await waitFor(() => expect(canvasElement.querySelector('[data-yours]')).toBeNull(), {
+      timeout: TURN_BANNER_MS + 1000,
+    })
+  },
+  parameters: {
+    controls: { disable: true },
+    modes: { 'reduced motion': { prefersReducedMotion: 'reduce' } },
+    docs: {
+      description: {
+        story:
+          'A new turn is announced across the middle of the table for a moment: whose turn it is, in large type, and its number.',
+      },
+    },
+  },
+}
+
+export const TurnStartInReplay: Story = {
+  render: (args) => <TurnStartStory onLegalAction={args.onLegalAction} replay />,
+  play: async ({ canvasElement }) => {
+    await waitFor(() =>
+      expect(within(canvasElement).getAllByText('Turn 6', { exact: false }).length).toBeGreaterThan(
+        0,
+      ),
+    )
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    await expect(canvasElement.querySelector('[data-yours]')).toBeNull()
+  },
+  parameters: {
+    controls: { disable: true },
+    docs: {
+      description: {
+        story:
+          'A replay steps through turns without the new-turn band; the phase track names whose turn it is.',
       },
     },
   },
