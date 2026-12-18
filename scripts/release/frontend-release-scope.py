@@ -22,10 +22,17 @@ ALLOWED_FILES = {'index.html', 'package.json', 'bun.lock', 'vite.config.ts',
                  'leyline'}
 
 
+# CI, developer and test-harness scripts and tools. The product server is compiled from
+# server/main.ts and its imports alone (scripts/release/build-server.sh), so none of these reach
+# it. A server import of one fails test_server_frontend_inputs_match_server_imports until the file
+# is listed in SERVER_FRONTEND_INPUTS, which makes its changes a full release again.
+TOOLING_PREFIXES = ('scripts/ci/', 'scripts/dev/', 'scripts/lib/', 'tools/')
+
+
 def frontend_only(path):
     return (
         path.startswith(('src/', 'public/', 'e2e/', 'docs/', '.storybook/', 'browser-engine/',
-                         'leyline/')) or path in ALLOWED_FILES or
+                         'leyline/') + TOOLING_PREFIXES) or path in ALLOWED_FILES or
         re.fullmatch(r'tsconfig(?:\.[\w-]+)?\.json', path) is not None
     )
 
