@@ -250,3 +250,22 @@ test('late reports for a retired match cannot borrow replacement match versions'
     setReportingContext(undefined)
   }
 })
+
+test('sanitizeReportingEvent tags error reports with smoke traffic on ?traffic=smoke sessions', () => {
+  const originalLocation = globalThis.location
+  Object.defineProperty(globalThis, 'location', {
+    configurable: true,
+    value: new URL('https://forgeweb.app/play/game?traffic=smoke'),
+  })
+  try {
+    const sanitized = sanitizeReportingEvent({
+      message: 'Worker failed during puzzle',
+    } as Parameters<typeof sanitizeReportingEvent>[0])
+    expect(sanitized.tags?.['traffic']).toBe('smoke')
+  } finally {
+    Object.defineProperty(globalThis, 'location', {
+      configurable: true,
+      value: originalLocation,
+    })
+  }
+})
