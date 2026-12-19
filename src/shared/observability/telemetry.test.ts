@@ -6,7 +6,6 @@ import {
   trackGameStart,
   trackBrowserLifecycle,
   trackGameRecovery,
-  trackEngineRuntimeSelected,
   trackEngineUnsupported,
   trackLogin,
 } from './analytics'
@@ -170,7 +169,6 @@ test('browser lifecycle joins attempt, match, account, format, and build identit
       deckId: 'deck-1',
       frontendBuild: 'frontend-1',
       engineBuild: 'engine-1',
-      engineRuntime: 'wasm',
       seed: 42,
     },
     { durationMs: 3210, cold: true },
@@ -190,7 +188,6 @@ test('browser lifecycle joins attempt, match, account, format, and build identit
         deck_id: 'deck-1',
         frontend_build: 'frontend-1',
         engine_build: 'engine-1',
-        engine_runtime: 'wasm',
         seed: 42,
         stage: 'match-started',
         duration_ms: 3210,
@@ -198,6 +195,7 @@ test('browser lifecycle joins attempt, match, account, format, and build identit
       }),
     },
   ])
+  expect(events[0]!.data).not.toHaveProperty('engine_runtime')
 })
 
 test('a successful login says whether it created the account', () => {
@@ -355,34 +353,6 @@ test('browser lifecycle carries bounded failure provenance', () => {
   })
 })
 
-test('a worker start names the runtime and the device class', () => {
-  const { events } = captureAnalytics(true)
-  trackEngineRuntimeSelected(
-    { runtime: 'wasm', device: 'mobile' },
-    {
-      execution: 'browser',
-      attemptId: 'attempt-1',
-      matchId: 'browser-1',
-      gameType: 'constructed',
-      engineRuntime: 'wasm',
-    },
-  )
-  trackEngineRuntimeSelected({ runtime: 'wasm', device: 'desktop' })
-
-  expect(events.map(({ name }) => name)).toEqual([
-    'engine-runtime-selected',
-    'engine-runtime-selected',
-  ])
-  expect(events[0]!.data).toMatchObject({
-    attempt_id: 'attempt-1',
-    match_id: 'browser-1',
-    engine_runtime: 'wasm',
-    device_class: 'mobile',
-  })
-  expect(events[1]!.data).toMatchObject({ engine_runtime: 'wasm', device_class: 'desktop' })
-  expect(events[1]!.data).not.toHaveProperty('attempt_id')
-})
-
 test('an unsupported browser names the missing capability and the device class', () => {
   const { events } = captureAnalytics(true)
   trackEngineUnsupported({ capability: 'wasm-gc', device: 'desktop' })
@@ -403,7 +373,6 @@ test('a failed start names its stage, the deadline that fired and the bytes rece
       attemptId: 'attempt-1',
       matchId: 'browser-1',
       gameType: 'constructed',
-      engineRuntime: 'wasm',
     },
     {
       reason: 'runtime',
@@ -433,7 +402,6 @@ test('runtime-ready carries how long the browser compiled the engine module', ()
       attemptId: 'attempt-1',
       matchId: 'browser-1',
       gameType: 'commander',
-      engineRuntime: 'wasm',
     },
     { durationMs: 140_000, compileMs: 131_250 },
   )
