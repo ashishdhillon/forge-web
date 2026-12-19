@@ -5,7 +5,7 @@ import type { BoardSnapshot } from '@engine/runtime/snapshot'
 import { STALE_ACTION_NOTICE } from '@engine/runtime/action-notice'
 import { HOLD_MS } from '../board/hold-to-inspect'
 import { TURN_BANNER_MS } from '../board/TurnBanner'
-import { BoardStory } from './BoardStory'
+import { BoardStory, FixtureControls } from './BoardStory'
 import { unpayableCostNotice } from '@engine/runtime/action-notice'
 import { OPPONENT_PLAY_HOLD_MS, OPPONENT_PLAY_SETTLE_MS } from '../board/OpponentPlay'
 import {
@@ -19,6 +19,7 @@ import {
   type CrowdedVariant,
 } from './fixtures'
 import { denseCreaturesBoard } from './dense-creatures-fixture'
+import { combatBoard } from './fixtures'
 
 type BoardStoryArgs = {
   board: BoardSnapshot
@@ -168,6 +169,22 @@ export const Midgame: Story = {
     await new Promise((resolve) => setTimeout(resolve, HOLD_MS + 100))
     await expect(beastInspection()).not.toBeInTheDocument()
     await fireEvent.pointerUp(card, { ...finger, clientX: 80 })
+    // The table moving under the spot last tapped replays a mouse-over long after the tap.
+    await new Promise((resolve) => setTimeout(resolve, 800))
+    await fireEvent.mouseOver(card)
+    await expect(beastInspection()).not.toBeInTheDocument()
+    // A mouse moving again, or a key, ends touch mode and hovering inspects again.
+    await fireEvent.pointerMove(card, { pointerType: 'mouse', clientX: 60, clientY: 60 })
+    await fireEvent.mouseOver(card)
+    await waitFor(() => expect(beastInspection()).toBeVisible())
+    await fireEvent.mouseOut(card)
+    await waitFor(() => expect(beastInspection()).not.toBeInTheDocument())
+    await fireEvent.pointerDown(card, finger)
+    await fireEvent.pointerUp(card, finger)
+    await fireEvent.keyDown(card, { key: 'Shift' })
+    await fireEvent.mouseOver(card)
+    await waitFor(() => expect(beastInspection()).toBeVisible())
+    await fireEvent.mouseOut(card)
   },
   args: { board: midgameBoard() },
   parameters: {
@@ -449,6 +466,49 @@ export const IdenticalTokens: Story = {
       '[data-zone="battlefield"] [data-card="Treasure"][data-controller-seat="1"]',
     )
     await expect([...treasures].map((card) => card.dataset['pileCount'])).toEqual(['3'])
+  },
+}
+
+function ClearingBoardStory({ onLegalAction }: Pick<BoardStoryArgs, 'onLegalAction'>) {
+  const [board, setBoard] = useState<BoardSnapshot>(denseCreaturesBoard)
+  return (
+    <>
+      <BoardStory board={board} onLegalAction={onLegalAction} />
+      <FixtureControls>
+        <button type="button" onClick={() => setBoard({ ...combatBoard(), prompt: null })}>
+          Clear the board
+        </button>
+      </FixtureControls>
+    </>
+  )
+}
+
+export const ClearingBoard: Story = {
+  render: (args) => <ClearingBoardStory onLegalAction={args.onLegalAction} />,
+  play: async ({ canvasElement }) => {
+    if (!window.matchMedia('(max-width: 600px)').matches) {
+      return
+    }
+    // Upright, a crowded board shrinks its cards; when it empties, they grow back to the room.
+    const cardWidth = () =>
+      Number.parseFloat(
+        canvasElement
+          .querySelector<HTMLElement>('[data-fill]')
+          ?.style.getPropertyValue('--canvas-card-w') ?? '',
+      )
+    await waitFor(() => expect(cardWidth()).toBe(56))
+    await userEvent.click(within(canvasElement).getByRole('button', { name: 'Clear the board' }))
+    await waitFor(() => expect(cardWidth()).toBeGreaterThan(56))
+  },
+  parameters: {
+    modes: { phonePortrait: { viewport: { width: 390, height: 664 } } },
+    controls: { disable: true },
+    docs: {
+      description: {
+        story:
+          'On an upright phone, do battlefield cards grow back when a crowded board empties? Clear the board to switch to a quiet one.',
+      },
+    },
   },
 }
 

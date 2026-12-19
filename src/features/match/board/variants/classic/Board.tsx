@@ -23,7 +23,12 @@ import { actionCostSuffix } from '../../action-label'
 import { useHoldToInspect } from '../../hold-to-inspect'
 import { ActionButton } from '../../ActionButton'
 import { ArrowLayer } from '../../ArrowLayer'
-import { BattlefieldCanvas, type BattlefieldCanvasHandle } from './BattlefieldCanvas'
+import {
+  BattlefieldCanvas,
+  PHONE_BOARD_QUERY,
+  UPRIGHT_PHONE_QUERY,
+  type BattlefieldCanvasHandle,
+} from './BattlefieldCanvas'
 import { BoardSettings, useBoardView } from '../../BoardSettings'
 import { GameLogDrawer } from '../../GameLogDrawer'
 import {
@@ -198,6 +203,8 @@ export function Board({
   bugReport,
 }: BoardProps) {
   const { onHover, handlers: holdToInspect } = useHoldToInspect(onHoverCard)
+  // A puzzle board, with its turn limit: it has its own phone header, and its help links sit in the options menu.
+  const puzzle = Boolean(context?.turns)
   const [gameLogOpen, setGameLogOpen] = useState(false)
   const showPrompt = Boolean((inputEnabled || replay) && board.prompt)
   const surface = showPrompt && board.prompt ? promptSurface(board.prompt) : undefined
@@ -236,6 +243,27 @@ export function Board({
     }
     return () => observer.disconnect()
   }, [view.playerPanelScale])
+  const supportLinks = !replay && interactive && bugReport && (
+    <>
+      <a
+        className={styles.reportBug}
+        href={bugReport.url}
+        onClick={bugReport.onOpen}
+        target="_blank"
+        rel="noopener noreferrer"
+        title="Report a bug (opens in a new tab)"
+      >
+        Report a bug ↗
+      </a>
+      <a
+        className={styles.reportBug}
+        {...discordLinkProps('bug-report')}
+        title="Community Discord (opens in a new tab)"
+      >
+        Discord ↗
+      </a>
+    </>
+  )
   const revealCard = (card: Element) => {
     if (!canvasRef.current?.reveal(card)) {
       card.scrollIntoView({ block: 'nearest', inline: 'nearest' })
@@ -516,7 +544,7 @@ export function Board({
       aria-label="Battlefield"
       data-board="true"
       data-card-art={view.hideCardArt ? 'off' : 'on'}
-      data-challenge={context?.turns ? 'true' : undefined}
+      data-challenge={puzzle ? 'true' : undefined}
       data-turn={board.turnNumber}
       data-priority={board.prioritySeatId}
       data-stack={board.stackCount}
@@ -584,26 +612,9 @@ export function Board({
       {/* Status cluster: the only chrome, floating in the free corner. */}
       <div className={styles.statusCluster}>
         {tableControls}
-        {!replay && interactive && bugReport && (
-          <a
-            className={styles.reportBug}
-            href={bugReport.url}
-            onClick={bugReport.onOpen}
-            target="_blank"
-            rel="noopener noreferrer"
-            title="Report a bug (opens in a new tab)"
-          >
-            Report a bug ↗
-          </a>
-        )}
-        {!replay && interactive && bugReport && (
-          <a
-            className={styles.reportBug}
-            {...discordLinkProps('bug-report')}
-            title="Community Discord (opens in a new tab)"
-          >
-            Discord ↗
-          </a>
+        {supportLinks && (
+          // One box, which an upright puzzle board hides: there the links sit in the board options menu.
+          <span className={styles.supportLinks}>{supportLinks}</span>
         )}
         {!replay && context && onPlayAgain && !board.gameOver && (
           <button className={styles.leaveMatch} type="button" onClick={onPlayAgain}>
@@ -611,7 +622,11 @@ export function Board({
           </button>
         )}
         {!replay && onBackToPlay && (
-          <button className={styles.leaveMatch} type="button" onClick={onBackToPlay}>
+          <button
+            className={cx(styles.leaveMatch, styles.backTo)}
+            type="button"
+            onClick={onBackToPlay}
+          >
             ←{' '}
             {context
               ? backLabel
@@ -627,7 +642,7 @@ export function Board({
             Disconnected
           </div>
         )}
-        <BoardSettings />
+        <BoardSettings links={puzzle ? supportLinks : undefined} />
         <button
           className={styles.leaveMatch}
           type="button"
@@ -648,7 +663,7 @@ export function Board({
           <strong>{context.label}</strong>
           <span>{context.objective}</span>
           {context.turns && board.turnNumber > 0 && !outcome && (
-            <span>
+            <span className={styles.turnsLeft}>
               {Math.max(0, context.turns - board.turnNumber + 1)}{' '}
               {context.turns - board.turnNumber + 1 === 1 ? 'turn' : 'turns'} remaining
             </span>
@@ -857,8 +872,10 @@ export function Board({
       >
         <BattlefieldCanvas
           ref={canvasRef}
-          allowed={!context?.turns}
+          query={puzzle ? UPRIGHT_PHONE_QUERY : PHONE_BOARD_QUERY}
           columns={Math.max(selfCreatures.length, opponentCreatures.length)}
+          focus={call}
+          keepSize={(!view.hideStack && board.stack.length > 0) || combat.length > 0}
         >
           <section
             className={cx(styles.lane, styles.landLane, styles.opponentLands)}

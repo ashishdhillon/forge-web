@@ -5,6 +5,11 @@ import { ChoiceLabel, choiceCard, choiceIdentityId, objectIdentityProps } from '
 import { cx } from '@shared/react/cx'
 import styles from './PromptDock.module.css'
 
+/** One group taking one target: the heading says "Choose a target", so its count adds nothing. */
+export function isSingleTarget(groups: NonNullable<TargetPromptView['targetGroups']>): boolean {
+  return groups.length === 1 && groups[0]!.max === 1
+}
+
 export function TargetPrompt({
   view,
   controls,
@@ -18,7 +23,10 @@ export function TargetPrompt({
     <>
       <div className={styles.promptBody}>
         {view.targetGroups && (
-          <div className={styles.targetProgress}>
+          <div
+            className={styles.targetProgress}
+            data-single-target={isSingleTarget(view.targetGroups) || undefined}
+          >
             {view.targetGroups.map((group) => (
               <span key={group.index}>
                 {view.targetGroups!.length > 1 ? `Selection ${group.index} · ` : ''}
