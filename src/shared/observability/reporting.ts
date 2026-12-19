@@ -4,6 +4,7 @@ import {
   analyticsTraffic,
   type BrowserAnalyticsContext,
   type BrowserFailureDiagnostic,
+  type TrafficPage,
 } from './analytics'
 
 import { browserFailureDetails, browserFailureEnvironment } from './browser-failure-details'
@@ -240,11 +241,8 @@ export function setReportingUser(playerId: string | null): void {
 }
 
 /** Strips private fields from a report and tags it with the session's traffic, as analytics events are. */
-export function sanitizeReportingEvent(
-  event: ErrorEvent,
-  traffic: 'smoke' | 'production' = analyticsTraffic(),
-): ErrorEvent {
-  event.tags = { ...event.tags, traffic }
+export function sanitizeReportingEvent(event: ErrorEvent, page?: TrafficPage): ErrorEvent {
+  event.tags = { ...event.tags, traffic: analyticsTraffic(page) }
   event.user = event.user?.id ? { id: event.user.id } : undefined
   delete event.extra
   if (event.contexts?.['browser_failure']) {
