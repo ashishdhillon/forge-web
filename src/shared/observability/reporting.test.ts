@@ -251,21 +251,13 @@ test('late reports for a retired match cannot borrow replacement match versions'
   }
 })
 
-test('sanitizeReportingEvent tags error reports with smoke traffic on ?traffic=smoke sessions', () => {
-  const originalLocation = globalThis.location
-  Object.defineProperty(globalThis, 'location', {
-    configurable: true,
-    value: new URL('https://forgeweb.app/play/game?traffic=smoke'),
-  })
-  try {
-    const sanitized = sanitizeReportingEvent({
-      message: 'Worker failed during puzzle',
-    } as Parameters<typeof sanitizeReportingEvent>[0])
-    expect(sanitized.tags?.['traffic']).toBe('smoke')
-  } finally {
-    Object.defineProperty(globalThis, 'location', {
-      configurable: true,
-      value: originalLocation,
-    })
-  }
+test('an error report carries the session traffic, so operator sessions can be told from players', () => {
+  const smoke = sanitizeReportingEvent(
+    { type: undefined, message: 'Worker failed during puzzle', tags: { match_id: 'match' } },
+    'smoke',
+  )
+  expect(smoke.tags).toEqual({ match_id: 'match', traffic: 'smoke' })
+
+  // Without a smoke-marked session a report reads as a player's.
+  expect(sanitizeReportingEvent({ type: undefined }).tags).toEqual({ traffic: 'production' })
 })

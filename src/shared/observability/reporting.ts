@@ -1,6 +1,10 @@
 import * as Sentry from '@sentry/react'
 import type { ErrorEvent } from '@sentry/react'
-import { analyticsTraffic, type BrowserAnalyticsContext, type BrowserFailureDiagnostic } from './analytics'
+import {
+  analyticsTraffic,
+  type BrowserAnalyticsContext,
+  type BrowserFailureDiagnostic,
+} from './analytics'
 
 import { browserFailureDetails, browserFailureEnvironment } from './browser-failure-details'
 import { sanitizeBrowserFailureSnapshot } from './browser-failure-snapshot'
@@ -226,7 +230,6 @@ export function initReporting(): void {
       beforeSend: (event) =>
         location.pathname.startsWith('/play/friend') ? null : sanitizeReportingEvent(event),
     })
-    Sentry.setTag('traffic', analyticsTraffic())
   } catch {
     // A reporting configuration or transport failure must not stop the app.
   }
@@ -236,11 +239,12 @@ export function setReportingUser(playerId: string | null): void {
   Sentry.setUser(playerId ? { id: playerId } : null)
 }
 
-export function sanitizeReportingEvent(event: ErrorEvent): ErrorEvent {
-  event.tags = {
-    ...event.tags,
-    traffic: event.tags?.['traffic'] ?? analyticsTraffic(),
-  }
+/** Strips private fields from a report and tags it with the session's traffic, as analytics events are. */
+export function sanitizeReportingEvent(
+  event: ErrorEvent,
+  traffic: 'smoke' | 'production' = analyticsTraffic(),
+): ErrorEvent {
+  event.tags = { ...event.tags, traffic }
   event.user = event.user?.id ? { id: event.user.id } : undefined
   delete event.extra
   if (event.contexts?.['browser_failure']) {
